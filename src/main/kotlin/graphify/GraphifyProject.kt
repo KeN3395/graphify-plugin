@@ -43,6 +43,8 @@ internal data class GraphifySnapshot(
     val log: String = "",
     val notificationKey: String? = null,
     val canUpdateCode: Boolean = false,
+    val indexMissing: Boolean = false,
+    val indexSeen: Boolean = false,
 )
 
 @Service(Service.Level.PROJECT)
@@ -54,6 +56,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     private var credentialJob: Job? = null
     private var notification: Notification? = null
     private var lastKey: String? = null
+    private var setupOffered = false
+    private var setupHint: Notification? = null
     private var autoAttempt: String? = null
     private var operationJob: Job? = null
     private val operationText = MutableStateFlow("")
@@ -90,6 +94,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "busy" -> "Индекс занят другой операцией Graphify."
                     "dirty" -> "Сохраните изменения в Git или дождитесь окончания операции Git."
                     "missing" -> "Индекс отсутствует. Выполните полный реиндекс."
+                    "git-required" -> "Для создания индекса нужен Git-репозиторий с первым коммитом в корне проекта."
+                    "current" -> "Индекс актуален."
                     "reindex" -> "Изменилась область индексации. Выполните полный реиндекс."
                     "code-first" -> "Сначала обновите индекс кода."
                     "removed" -> "Индекс перемещён в резервную копию."
@@ -100,6 +106,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     }
                     "ok" -> result["engine"]?.asString?.let { "Graphify $it доступен." } ?: "Операция выполнена."
                     else -> "Операция завершена."
+                }
+                if (state in setOf("updated", "partial") && operation in setOf("initialize", "rebuild")) {
+                    settings.markIndexUsed()
                 }
                 operationText.value = message
                 if (resultAction != null && state == "ok") {
@@ -155,7 +164,23 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         else GraphifySnapshot("Проверка доступна в доверенном проекте.")
         withContext(Dispatchers.EDT) {
             mutableState.value = snapshot
-            val key = snapshot.notificationKey.takeIf { project.service<GraphifySettings>().notificationsEnabled }
+            val settings = project.service<GraphifySettings>()
+            if (snapshot.indexSeen) settings.markIndexUsed()
+            if (!snapshot.indexMissing || !settings.onboardingEnabled || settings.state.indexUsedBefore) {
+                setupHint?.expire()
+                setupHint = null
+            }
+            if (snapshot.indexMissing && settings.onboardingEnabled && !settings.state.indexUsedBefore && !setupOffered) {
+                setupOffered = true
+                setupHint = NotificationGroupManager.getInstance().getNotificationGroup("Graphify Setup")
+                    .createNotification("Graphify для этого проекта не настроен.", NotificationType.INFORMATION)
+                    .addAction(NotificationAction.createSimpleExpiring("Настроить") { showGraphifySetup(project, this@GraphifyProject) })
+                    .addAction(NotificationAction.createSimpleExpiring("Не показывать снова") {
+                        settings.onboardingEnabled = false
+                    })
+                    .also { it.notify(project) }
+            }
+            val key = snapshot.notificationKey.takeIf { settings.notificationsEnabled }
             if (lastKey != key) {
                 notification?.expire()
                 notification = key?.let {
@@ -187,8 +212,18 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             ?: return GraphifySnapshot("Каталог проекта отсутствует.")
         val out = project.service<GraphifySettings>().indexPath(root)
             ?: return GraphifySnapshot("Укажите каталог индекса в настройках Graphify.")
-        if (!Files.isDirectory(out)) return GraphifySnapshot("Индекс Graphify отсутствует.")
+        if (!Files.exists(out)) return GraphifySnapshot("Индекс Graphify отсутствует.", indexMissing = true)
+        if (!Files.isDirectory(out)) return GraphifySnapshot("Путь индекса занят файлом.")
         if (!isInsideProject(root, out)) return GraphifySnapshot("Каталог индекса находится вне проекта.")
+        val graphExists = Files.isRegularFile(out.resolve("graph.json"), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        if (!Files.exists(out.resolve("graph.json"))) {
+            val history = runCatching {
+                Files.newDirectoryStream(out, ".graphify-backup-*").use { entries ->
+                    entries.any { Files.isRegularFile(it.resolve("graph.json"), java.nio.file.LinkOption.NOFOLLOW_LINKS) }
+                }
+            }.getOrDefault(false)
+            return GraphifySnapshot("Индекс Graphify отсутствует.", indexMissing = !history, indexSeen = history)
+        }
         val report = readArtifact(out, "GRAPH_REPORT.md", tail = false)
         val log = listOf("update.log", "ide-update.log").mapNotNull { name ->
             readArtifact(out, name, tail = true).takeIf(String::isNotEmpty)?.let { "$name\n$it" }
@@ -234,14 +269,14 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 ).joinToString("\n")
                 val key = "${result["head"]}:$commit:$pending".takeIf { state == "stale" || state == "reindex" }
                 GraphifySnapshot(details, report, log, key,
-                    state == "stale" && result["scoped_commit_changes"]?.asBoolean == true)
+                    state == "stale" && result["scoped_commit_changes"]?.asBoolean == true, indexSeen = graphExists)
             } finally {
                 if (process.isAlive) process.destroyForcibly()
             }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            GraphifySnapshot("Проверка индекса завершилась ошибкой.", report, log)
+            GraphifySnapshot("Проверка индекса завершилась ошибкой.", report, log, indexSeen = graphExists)
         }
     }
 

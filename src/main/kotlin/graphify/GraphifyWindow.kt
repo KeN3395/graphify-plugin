@@ -62,6 +62,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                             graphify.run("mcp", resultAction = { showMcp(project, it) })
                         }
                         item("Экспорт") { showExport(project, graphify) }
+                        item("Настроить Graphify") { showGraphifySetup(project, graphify) }
                         item("Обновить код") { graphify.run("update-code") }
                         item("Обновить документацию") { graphify.run("update-docs") }
                         item("Область индексации") {

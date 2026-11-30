@@ -21,7 +21,7 @@ from status import check, git, git_pathspec, visible_changes, working_changes
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "graph.json")
 OPERATIONS = ("check", "scope", "save-scope", "update-code", "update-docs",
-              "test-provider", "backups", "prune-backups", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
+              "test-provider", "backups", "prune-backups", "initialize", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
 
 
 class Cancelled(BaseException):
@@ -489,9 +489,45 @@ def graph_tools(root, out, operation, data):
             "config": {"mcpServers": {"graphify": {"command": sys.executable, "args": args, "env": env}}}}
 
 
+def ensure_index_ignored(out):
+    path = out / ".gitignore"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("invalid index ignore file")
+    existing = path.read_bytes() if path.is_file() else b""
+    if existing.splitlines()[-1:] == [b"/*"]:
+        return
+    separator = b"\n" if existing and not existing.endswith(b"\n") else b""
+    with tempfile.TemporaryDirectory(prefix=".ignore-stage-", dir=out) as directory:
+        staged = Path(directory) / ".gitignore"
+        staged.write_bytes(existing + separator + b"/*\n")
+        if path.is_file():
+            shutil.copymode(path, staged)
+        os.replace(staged, path)
+
+
 def execute(root, out, operation, data, keep=5):
     if operation == "check":
         return check(root, out)
+    if not out.is_dir():
+        if operation == "backups":
+            return {"state": "ok", "backups": []}
+        if operation in ("scope", "nodes", "navigate", "export", "mcp", "remove", "restore",
+                         "update-code", "update-docs", "recluster"):
+            return {"state": "missing"}
+    if operation == "test-provider":
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            doc = fixture / "fixture.md"
+            doc.write_text("# Example\nA gardener waters a rose every morning.\n")
+            return {"state": "ok" if extract_documents(fixture, fixture, [doc]) else "failed"}
+    if operation in ("initialize", "rebuild"):
+        try:
+            repo = git(root, "rev-parse", "--show-toplevel").decode().strip()
+            if Path(repo).resolve() != root:
+                return {"state": "git-required"}
+            git(root, "rev-parse", "--verify", "HEAD")
+        except subprocess.CalledProcessError:
+            return {"state": "git-required"}
     from graphify.watch import _rebuild_lock
     for name in (*ARTIFACTS, "scope.json", ".rebuild.lock"):
         if (out / name).is_symlink():
@@ -499,6 +535,12 @@ def execute(root, out, operation, data, keep=5):
     with _rebuild_lock(out) as locked:
         if not locked:
             return {"state": "busy"}
+        if operation in ("initialize", "rebuild", "update-code", "update-docs", "recluster", "restore", "save-scope"):
+            ensure_index_ignored(out)
+        if operation == "initialize":
+            if (out / "graph.json").exists():
+                return {"state": "current"}
+            operation = "rebuild"
         if operation in ("nodes", "navigate", "export", "mcp"):
             return graph_tools(root, out, operation, data)
         if operation == "backups":
@@ -537,12 +579,6 @@ def execute(root, out, operation, data, keep=5):
             files = {f for item in scans for names in item["files"].values() for f in names}
             return {"state": "ok", "include_roots": paths, "exclude": scope.get("exclude", []),
                     "count": len(files), "preview": sorted(str(Path(f).relative_to(root)) for f in files)[:200]}
-        if operation == "test-provider":
-            with tempfile.TemporaryDirectory() as directory:
-                fixture = Path(directory)
-                doc = fixture / "fixture.md"
-                doc.write_text("# Example\nA gardener waters a rose every morning.\n")
-                return {"state": "ok" if extract_documents(fixture, fixture, [doc]) else "failed"}
         return update_index(root, out, operation, scope, paths, keep)
 
 
@@ -553,7 +589,7 @@ def cancel(*_):
 def log_operation(out, operation, result):
     if not out.is_dir() or operation not in {
         "save-scope", "update-code", "update-docs", "test-provider",
-        "rebuild", "remove", "restore", "recluster",
+        "initialize", "rebuild", "remove", "restore", "recluster",
     }:
         return
     try:
@@ -597,8 +633,8 @@ def main():
         else:
             root = args.root.resolve(strict=True)
             destination = args.out.resolve()
-            destination.relative_to(root)
-            if destination == root:
+            relative = destination.relative_to(root)
+            if destination == root or any(part.casefold() == ".git" for part in relative.parts):
                 raise ValueError("index must use a dedicated directory")
             out = destination
             os.environ["GRAPHIFY_OUT"] = str(out)

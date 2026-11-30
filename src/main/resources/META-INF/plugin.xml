@@ -10,6 +10,7 @@
         <postStartupActivity implementation="graphify.GraphifyStartup"/>
         <projectConfigurable parentId="tools" id="graphify.localindex.settings" displayName="Graphify"
                              instance="graphify.GraphifyConfigurable" nonDefaultProject="true"/>
+        <notificationGroup id="Graphify Setup" displayType="BALLOON" isLogByDefault="false"/>
         <notificationGroup id="Graphify" displayType="BALLOON"/>
     </extensions>
 </idea-plugin>

@@ -108,6 +108,23 @@ class GraphifyLifecycleTest(unittest.TestCase):
     def run_operation(self, operation, data=None):
         return runner.execute(self.root, self.out, operation, data)
 
+    def test_initialize_only_on_request_and_ignore_the_index(self):
+        destination = self.root / ".agents" / "custom-index"
+        self.assertEqual(runner.execute(self.root, destination, "check", None)["state"], "missing")
+        self.assertEqual(runner.execute(self.root, destination, "backups", None)["backups"], [])
+        self.assertFalse(destination.exists())
+        self.assertEqual(runner.execute(self.root, destination, "initialize", None)["state"], "updated")
+        self.assertEqual((destination / ".gitignore").read_text(), "/*\n")
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
+        self.assertEqual(runner.execute(self.root, destination, "initialize", None)["state"], "current")
+
+    def test_initialize_without_git_returns_actionable_state_and_creates_no_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            dest = root / ".agents" / "graphify"
+            self.assertEqual(runner.execute(root, dest, "initialize", None)["state"], "git-required")
+            self.assertFalse(dest.exists())
+
     def test_git_update_rebuild_and_recovery(self):
         self.assertEqual(self.run_operation("rebuild")["state"], "updated")
         self.assertEqual(self.run_operation("check")["state"], "current")
@@ -194,3 +211,34 @@ class BackupHistoryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 runner.restore_index(Path(directory), "../graph.json")
+
+
+class IndexIgnoreTest(unittest.TestCase):
+    def test_ignore_covers_the_whole_index_without_touching_root_gitignore(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            out = root / ".agents/graphify"
+            out.mkdir(parents=True)
+            (out / ".gitignore").write_text("# existing rule\n!graph.json\n")
+            runner.ensure_index_ignored(out)
+            runner.ensure_index_ignored(out)
+            self.assertEqual((out / ".gitignore").read_text().count("/*"), 1)
+            self.assertFalse((root / ".gitignore").exists())
+            for artifact in ("graph.json", ".gitignore", "nested/graph.json"):
+                self.assertEqual(subprocess.run(
+                    ["git", "check-ignore", "-q", "--", f".agents/graphify/{artifact}"],
+                    cwd=root,
+                ).returncode, 0)
+
+    def test_ignore_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            target = out / "unrelated"
+            target.write_text("keep")
+            (out / ".gitignore").symlink_to(target)
+            with self.assertRaises(ValueError):
+                runner.ensure_index_ignored(out)
+            self.assertEqual(target.read_text(), "keep")

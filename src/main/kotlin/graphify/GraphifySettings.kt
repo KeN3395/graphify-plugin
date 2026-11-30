@@ -31,6 +31,8 @@ internal class GraphifySettings :
         val providerConcurrency: String = "1",
         val autoUpdate: Boolean = false,
         val backupRetention: String = "5",
+        val onboardingEnabled: Boolean = true,
+        val indexUsedBefore: Boolean = false,
     )
 
     var indexDirectory: String
@@ -69,17 +71,25 @@ internal class GraphifySettings :
         get() = state.backupRetention
         set(value) { updateState { it.copy(backupRetention = value.trim()) } }
 
+    var onboardingEnabled: Boolean
+        get() = state.onboardingEnabled
+        set(value) { updateState { it.copy(onboardingEnabled = value) } }
+
+    fun markIndexUsed() {
+        if (!state.indexUsedBefore) updateState { it.copy(indexUsedBefore = true) }
+    }
+
     fun indexPath(root: Path): Path? =
         relativeIndexPath(indexDirectory)?.let(root::resolve)
 }
 
-private fun relativeIndexPath(input: String): Path? {
+internal fun relativeIndexPath(input: String): Path? {
     val path = try {
         Path.of(input.trim()).normalize()
     } catch (_: InvalidPathException) {
         return null
     }
-    return path.takeUnless { it.isAbsolute || it.toString().isEmpty() || it.startsWith("..") }
+    return path.takeUnless { it.isAbsolute || it.toString().isEmpty() || it.startsWith("..") || it.any { part -> part.toString().equals(".git", ignoreCase = true) } }
 }
 
 internal class GraphifyConfigurable(private val project: Project) : BoundConfigurable("Graphify") {
@@ -102,6 +112,10 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
             row {
                 checkBox("Уведомлять, когда граф требует обновления")
                     .bindSelected(settings::notificationsEnabled)
+            }
+            row {
+                checkBox("Предлагать настройку Graphify при открытии проекта")
+                    .bindSelected(settings::onboardingEnabled)
             }
             row {
                 checkBox("Автоматически обновлять индекс кода")
