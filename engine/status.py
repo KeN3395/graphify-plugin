@@ -14,6 +14,34 @@ def git(root, *args):
     ).stdout
 
 
+def visible_changes(root, paths, scope, raw):
+    names = [root / os.fsdecode(path) for path in raw.split(b"\0") if path]
+    if not names:
+        return False
+    try:
+        from graphify.detect import ignored_predicate
+    except ImportError:
+        return bool(names)
+    for entry in paths:
+        scan_root = root / entry
+        relevant = [path for path in names if path.is_relative_to(scan_root)]
+        if relevant:
+            ignored = ignored_predicate(scan_root, extra_excludes=scope.get("exclude", []))
+            if any(not ignored(path) for path in relevant):
+                return True
+    return False
+
+
+def git_pathspec(paths):
+    return ["--", *[":(literal)" + path for path in paths]]
+
+
+def working_changes(root, paths, scope):
+    return any(visible_changes(root, paths, scope, git(
+        root, "diff", "--no-renames", "--name-only", "-z", *extra, *git_pathspec(paths)
+    )) for extra in ((), ("--cached",)))
+
+
 def check(root, out):
     root = root.resolve(strict=True)
     out = out.resolve()
@@ -45,14 +73,15 @@ def check(root, out):
         digit not in "0123456789abcdef" for digit in indexed
     ):
         raise ValueError("invalid index commit")
-    pathspec = ["--", *[":(literal)" + path for path in paths]]
-    dirty = bool(git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no", *pathspec))
+    dirty = working_changes(root, paths, scope)
     try:
         git(root, "cat-file", "-e", indexed + "^{commit}")
     except subprocess.CalledProcessError:
         return {**state, "state": "reindex", "indexed_commit": indexed, "head": head,
                 "nodes": len(graph["nodes"]), "links": len(graph["links"])}
-    changed = indexed != head and bool(git(root, "diff", "--name-only", "-z", indexed, head, *pathspec))
+    changed = indexed != head and visible_changes(root, paths, scope, git(
+        root, "diff", "--no-renames", "--name-only", "-z", indexed, head, *git_pathspec(paths)
+    ))
     pending = (out / "needs_update").is_file()
     state.update(
         state="dirty" if dirty else "reindex" if (out / ".scope_changed").exists()

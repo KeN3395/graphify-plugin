@@ -122,6 +122,35 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual(self.run_operation("restore")["state"], "restored")
         self.assertEqual(self.run_operation("check")["state"], "current")
 
+    def test_scope_editor_can_repair_missing_previous_directory(self):
+        (self.out / "scope.json").write_text(json.dumps({"include_roots": ["missing"]}))
+        self.assertEqual(self.run_operation("scope")["count"], 0)
+        result = self.run_operation("save-scope", {"include_roots": ["src"], "exclude": ["*.php"]})
+        self.assertEqual(result["count"], 0)
+        self.assertEqual(result["include_roots"], ["src"])
+        self.assertTrue((self.out / ".scope_changed").is_file())
+
+    def test_excluded_changes_do_not_make_index_stale(self):
+        (self.out / "scope.json").write_text(json.dumps({"include_roots": ["src"], "exclude": ["ignored.php"]}))
+        ignored = self.source.with_name("ignored.php")
+        ignored.write_text("<?php\nfunction ignored() {}\n")
+        self.git("add", "src")
+        self.git("commit", "-qm", "add excluded source")
+        self.assertEqual(self.run_operation("rebuild")["state"], "updated")
+        ignored.write_text("<?php\nfunction changed() {}\n")
+        self.assertEqual(self.run_operation("check")["state"], "current")
+        self.git("commit", "-qam", "change excluded source")
+        self.assertEqual(self.run_operation("check")["state"], "current")
+
+    def test_export_is_isolated_from_active_index(self):
+        self.run_operation("rebuild")
+        html = self.out / "graph.html"
+        html.write_text("active graph")
+        result = self.run_operation("export", {"kind": "html"})
+        self.assertEqual(result["state"], "ok")
+        self.assertTrue((Path(result["path"]) / "graph.html").is_file())
+        self.assertEqual(html.read_text(), "active graph")
+
     def test_runner_reports_busy_while_hook_has_shared_lock(self):
         from graphify.watch import _rebuild_lock
         with _rebuild_lock(self.out) as acquired:

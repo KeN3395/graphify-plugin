@@ -15,7 +15,7 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
-from status import check, git
+from status import check, git, git_pathspec, visible_changes, working_changes
 
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "graph.json")
@@ -106,34 +106,26 @@ def restore_index(out):
         publish(staged, out, ARTIFACTS + (".scope_changed",))
 
 
-def pathspec(paths):
-    return ["--", *[":(literal)" + path for path in paths]]
-
-
-def working_changes(root, paths):
-    return bool(git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no", *pathspec(paths)))
-
-
-def scope_paths(root, entries):
-    if not entries:
+def scope_paths(root, entries, *, require_existing=True):
+    if not isinstance(entries, list) or not entries:
         raise ValueError("empty scope")
-    directories = [(root / entry).resolve(strict=True) for entry in entries]
-    if not all(directory.is_dir() for directory in directories):
+    directories = [(root / entry).resolve(strict=require_existing) for entry in entries]
+    if require_existing and not all(directory.is_dir() for directory in directories):
         raise ValueError("scan roots must be directories")
     return sorted({str(directory.relative_to(root)) for directory in directories})
 
 
-def read_scope(root, out):
+def read_scope(root, out, *, require_existing=True):
     file = out / "scope.json"
     scope = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {"include_roots": ["."]}
-    paths = scope_paths(root, scope["include_roots"])
+    paths = scope_paths(root, scope["include_roots"], require_existing=require_existing)
     return scope, paths
 
 
 def scan(root, out, paths, scope):
     from graphify.detect import detect
     return [detect(root / path, cache_root=out, extra_excludes=scope.get("exclude", []))
-            for path in paths]
+            for path in paths if (root / path).is_dir()]
 
 
 def extract_documents(root, out, documents):
@@ -195,11 +187,13 @@ def update_index(root, out, operation, scope, paths):
         return {"state": "missing"}
     graph = validate_graph(graph_file) if graph_file.is_file() else {"nodes": [], "links": []}
     head = git(root, "rev-parse", "HEAD").decode().strip()
-    if working_changes(root, paths):
+    if working_changes(root, paths, scope):
         return {"state": "dirty"}
     indexed = graph.get("built_at_commit")
     if operation in ("update-docs", "recluster") and indexed != head:
-        if not indexed or git(root, "diff", "--name-only", "-z", indexed, head, *pathspec(paths)):
+        if not indexed or visible_changes(root, paths, scope, git(
+            root, "diff", "--no-renames", "--name-only", "-z", indexed, head, *git_pathspec(paths)
+        )):
             return {"state": "code-first"}
     if (out / ".scope_changed").exists() and not rebuild:
         return {"state": "reindex"}
@@ -214,7 +208,7 @@ def update_index(root, out, operation, scope, paths):
     changed_paths = set()
     if operation == "update-code" and indexed != head:
         changed_paths = {root / os.fsdecode(f) for f in git(
-            root, "diff", "--no-renames", "--name-only", "-z", indexed, head, *pathspec(paths)
+            root, "diff", "--no-renames", "--name-only", "-z", indexed, head, *git_pathspec(paths)
         ).split(b"\0") if f}
     sources = sorted(eligible if rebuild else eligible & changed_paths)
     deleted = {str(p.relative_to(root)) for p in changed_paths if not p.exists()}
@@ -331,7 +325,7 @@ def update_index(root, out, operation, scope, paths):
         ids = {node["id"] for node in result["nodes"]}
         if any(node["id"] not in ids for node in graph["nodes"] if retain_semantic(node)):
             raise ValueError("export omitted semantic nodes")
-        if git(root, "rev-parse", "HEAD").decode().strip() != head or working_changes(root, paths):
+        if git(root, "rev-parse", "HEAD").decode().strip() != head or working_changes(root, paths, scope):
             return {"state": "dirty"}
         if pending:
             (staged / "needs_update").touch()
@@ -358,7 +352,8 @@ def graph_tools(root, out, operation, data):
         needle = data["query"].casefold()
         nodes = []
         for node in graph["nodes"]:
-            if needle in node.get("label", "").casefold() or needle in node.get("source_file", "").casefold():
+            if any(needle in (node.get(key) or "").casefold()
+                   for key in ("label", "source_file", "community_name")):
                 nodes.append({key: node.get(key) for key in
                               ("id", "label", "source_file", "source_location", "community_name")})
                 if len(nodes) == 100:
@@ -379,7 +374,11 @@ def graph_tools(root, out, operation, data):
                 "text": (result.stdout or result.stderr)[-50000:]}
     if operation == "export":
         kind = data["kind"]
-        if kind not in ("html", "svg", "graphml", "obsidian", "wiki", "callflow-html"):
+        if kind == "svg":
+            from importlib.util import find_spec
+            if find_spec("matplotlib") is None:
+                return {"state": "failed", "error": "svg-dependency"}
+        if kind not in ("html", "svg", "graphml", "obsidian", "wiki", "callflow-html", "neo4j", "tree"):
             raise ValueError("unknown export")
         folder = out / "exports"
         if folder.is_symlink():
@@ -387,13 +386,20 @@ def graph_tools(root, out, operation, data):
         folder.mkdir(exist_ok=True)
         target = Path(tempfile.mkdtemp(prefix=kind + "-", dir=folder))
         env = {**os.environ, "GRAPHIFY_OUT": str(target)}
-        args = ["export", kind, "--graph", str(graph_path)]
+        staged_graph = target / "graph.json"
+        shutil.copy2(graph_path, staged_graph)
+        args = ["export", kind, "--graph", str(staged_graph)]
+        if kind == "tree":
+            args = ["tree", "--graph", str(staged_graph), "--output", str(target / "GRAPH_TREE.html")]
         if kind == "obsidian":
             args.extend(["--dir", str(target)])
         if kind == "callflow-html":
             args.extend(["--output", str(target / "callflow.html")])
-        result = subprocess.run([sys.executable, "-m", "graphify", *args], cwd=target,
-                                env=env, capture_output=True, timeout=120)
+        try:
+            result = subprocess.run([sys.executable, "-m", "graphify", *args], cwd=target,
+                                    env=env, capture_output=True, timeout=120)
+        finally:
+            staged_graph.unlink(missing_ok=True)
         return {"state": "ok", "path": str(target)} if not result.returncode else {"state": "failed"}
     dependencies = out / "mcp-deps"
     env = {"GRAPHIFY_QUERY_LOG_DISABLE": "1"}
@@ -449,15 +455,19 @@ def execute(root, out, operation, data):
             scope = json.loads(scope_file.read_text(encoding="utf-8")) if scope_file.is_file() else {}
             paths = scope_paths(root, data["include_roots"])
         else:
-            scope, paths = read_scope(root, out)
+            scope, paths = read_scope(root, out, require_existing=operation != "scope")
         if operation in ("scope", "save-scope"):
             if operation == "save-scope":
                 scope.update(include_roots=[str(root / path) for path in paths], exclude=data["exclude"])
                 with tempfile.TemporaryDirectory(dir=out) as temp:
                     candidate = Path(temp) / "scope.json"
                     candidate.write_text(json.dumps(scope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    (out / ".scope_changed").touch()
-                    os.replace(candidate, out / "scope.json")
+                    patterns = data["exclude"]
+                    if not isinstance(patterns, list) or not all(isinstance(item, str) for item in patterns):
+                        raise ValueError("invalid scan exclusions")
+                    if not (out / "scope.json").is_file() or (out / "scope.json").read_bytes() != candidate.read_bytes():
+                        (out / ".scope_changed").touch()
+                        os.replace(candidate, out / "scope.json")
             scans = scan(root, out, paths, scope)
             files = {f for item in scans for names in item["files"].values() for f in names}
             return {"state": "ok", "include_roots": paths, "exclude": scope.get("exclude", []),

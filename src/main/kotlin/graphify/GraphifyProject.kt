@@ -68,7 +68,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
 
     fun run(operation: String, data: JsonObject? = null, showResult: Boolean = true,
             resultAction: ((JsonObject) -> Unit)? = null) {
-        if (!project.isTrusted() || operationJob?.isActive == true) return
+        if (!project.isTrusted() || operationJob?.isCompleted == false) return
         val root = project.basePath?.let(Path::of) ?: return
         val settings = project.service<GraphifySettings>()
         val out = settings.indexPath(root) ?: return
@@ -89,7 +89,10 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "code-first" -> "Сначала обновите индекс кода."
                     "removed" -> "Индекс перемещён в резервную копию."
                     "restored" -> "Индекс восстановлен."
-                    "failed" -> "Операция завершилась ошибкой. ${result["error"]?.asString.orEmpty()}"
+                    "failed" -> when (val reason = result["error"]?.asString) {
+                        "svg-dependency" -> "Для экспорта SVG установите matplotlib в Python исполнителя."
+                        else -> "Операция завершилась ошибкой. ${reason.orEmpty()}"
+                    }
                     "ok" -> result["engine"]?.asString?.let { "Graphify $it доступен." } ?: "Операция выполнена."
                     else -> "Операция завершена."
                 }
@@ -150,7 +153,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             }
             if (!snapshot.canUpdateCode) autoAttempt = null
             if (project.service<GraphifySettings>().autoUpdate && snapshot.canUpdateCode &&
-                autoAttempt != snapshot.notificationKey && operationJob?.isActive != true) {
+                autoAttempt != snapshot.notificationKey && operationJob?.isCompleted != false) {
                 autoAttempt = snapshot.notificationKey
                 run("update-code", showResult = false)
             }
@@ -171,7 +174,10 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         return try {
             val script = javaClass.getResourceAsStream("/engine/status.py")
                 ?.use { it.readBytes() } ?: error("missing engine")
-            val process = ProcessBuilder("/usr/bin/python3", "-", "check",
+            val configuredPython = Path.of(project.service<GraphifySettings>().pythonPath)
+            val python = if (configuredPython.isAbsolute && Files.isExecutable(configuredPython))
+                configuredPython.toString() else "/usr/bin/python3"
+            val process = ProcessBuilder(python, "-E", "-", "check",
                 "--root", root.toString(), "--out", out.toString())
                 .directory(root.toFile())
                 .redirectError(ProcessBuilder.Redirect.DISCARD)

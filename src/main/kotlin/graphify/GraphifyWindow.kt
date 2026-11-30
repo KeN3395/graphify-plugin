@@ -53,7 +53,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                             add(JMenuItem(label).apply { addActionListener { action() } })
                         }
                         item("Найти узел") {
-                            val query = Messages.showInputDialog(project, "Символ или файл", "Graphify", null)
+                            val query = Messages.showInputDialog(project, "Символ, файл или сообщество", "Graphify", null)
                             if (query != null) graphify.run("nodes", JsonObject().apply { addProperty("query", query) },
                                 resultAction = { showNodes(project, graphify, it) })
                         }
@@ -177,7 +177,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
     }
 
     private fun showExport(project: Project, graphify: GraphifyProject) {
-        val kinds = arrayOf("html", "svg", "graphml", "obsidian", "wiki", "callflow-html")
+        val kinds = arrayOf("html", "svg", "graphml", "obsidian", "wiki", "callflow-html", "tree", "neo4j")
         val kind = Messages.showEditableChooseDialog("Формат экспорта", "Graphify", null, kinds, kinds[0], null)
         if (kind in kinds) graphify.run("export", JsonObject().apply { addProperty("kind", kind) },
             resultAction = { showText(project, "Экспорт Graphify", it["path"].asString) })
