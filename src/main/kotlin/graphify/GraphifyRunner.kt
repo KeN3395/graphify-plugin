@@ -1,0 +1,72 @@
+package graphify
+
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.intellij.credentialStore.CredentialAttributes
+import com.intellij.ide.passwordSafe.PasswordSafe
+import com.intellij.openapi.project.Project
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.TimeUnit
+
+internal fun providerCredentials(project: Project, endpoint: String) =
+    CredentialAttributes("Graphify Qwen", "${project.locationHash}:$endpoint")
+
+internal object GraphifyRunner {
+    suspend fun execute(
+        project: Project,
+        root: Path,
+        out: Path,
+        settings: GraphifySettings.Values,
+        operation: String,
+        data: JsonObject?,
+    ): JsonObject = runInterruptible(Dispatchers.IO) {
+        val python = Path.of(settings.pythonPath)
+        require(python.isAbsolute && Files.isExecutable(python))
+        val temp = Files.createTempDirectory("graphify-runner-")
+        try {
+            for (name in listOf("runner.py", "status.py")) {
+                javaClass.getResourceAsStream("/engine/$name")!!.use { Files.copy(it, temp.resolve(name)) }
+            }
+            val output = temp.resolve("result.json")
+            val input = temp.resolve("request.json")
+            Files.writeString(input, data?.toString().orEmpty())
+            val builder = ProcessBuilder(
+                python.toString(), "-E", temp.resolve("runner.py").toString(), operation,
+                "--root", root.toString(), "--out", out.toString(),
+            ).directory(root.toFile())
+                .redirectInput(input.toFile())
+                .redirectOutput(output.toFile())
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+            val environment = builder.environment()
+            environment.keys.removeIf { it.startsWith("OPENAI_") || it.startsWith("GRAPHIFY_") || it == "PYTHONPATH" }
+            if (operation in setOf("update-docs", "test-provider") && settings.providerUrl.isNotBlank()) {
+                environment["OPENAI_BASE_URL"] = settings.providerUrl
+                environment["OPENAI_MODEL"] = settings.providerModel
+                environment["GRAPHIFY_API_TIMEOUT"] = settings.providerTimeout
+                environment["GRAPHIFY_CONCURRENCY"] = settings.providerConcurrency
+                environment["GRAPHIFY_MAX_RETRIES"] = "0"
+                PasswordSafe.instance.getPassword(providerCredentials(project, settings.providerUrl))?.let {
+                    environment["OPENAI_API_KEY"] = it
+                }
+            }
+            val process = builder.start()
+            try {
+                check(process.waitFor(30, TimeUnit.MINUTES)) { "timeout" }
+                check(Files.size(output) <= 1_000_000) { "oversized result" }
+                val result = Files.newBufferedReader(output).use { JsonParser.parseReader(it).asJsonObject }
+                check(result["protocol"]?.asInt == 1) { "unknown runner protocol" }
+                result
+            } finally {
+                if (process.isAlive) {
+                    process.destroy()
+                    if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly()
+                }
+            }
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+}

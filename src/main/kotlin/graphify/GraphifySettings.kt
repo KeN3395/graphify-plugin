@@ -12,6 +12,7 @@ import com.intellij.openapi.ui.DialogPanel
 import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.panel
+import java.net.URI
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 
@@ -23,6 +24,12 @@ internal class GraphifySettings :
     data class Values(
         val indexDirectory: String = ".agents/graphify",
         val notificationsEnabled: Boolean = true,
+        val pythonPath: String = Path.of(System.getProperty("user.home"), ".local/share/graphify/bin/python").toString(),
+        val providerUrl: String = "",
+        val providerModel: String = "",
+        val providerTimeout: String = "60",
+        val providerConcurrency: String = "1",
+        val autoUpdate: Boolean = false,
     )
 
     var indexDirectory: String
@@ -32,6 +39,30 @@ internal class GraphifySettings :
     var notificationsEnabled: Boolean
         get() = state.notificationsEnabled
         set(value) { updateState { it.copy(notificationsEnabled = value) } }
+
+    var pythonPath: String
+        get() = state.pythonPath
+        set(value) { updateState { it.copy(pythonPath = value.trim()) } }
+
+    var providerUrl: String
+        get() = state.providerUrl
+        set(value) { updateState { it.copy(providerUrl = value.trim()) } }
+
+    var providerModel: String
+        get() = state.providerModel
+        set(value) { updateState { it.copy(providerModel = value.trim()) } }
+
+    var providerTimeout: String
+        get() = state.providerTimeout
+        set(value) { updateState { it.copy(providerTimeout = value.trim()) } }
+
+    var providerConcurrency: String
+        get() = state.providerConcurrency
+        set(value) { updateState { it.copy(providerConcurrency = value.trim()) } }
+
+    var autoUpdate: Boolean
+        get() = state.autoUpdate
+        set(value) { updateState { it.copy(autoUpdate = value) } }
 
     fun indexPath(root: Path): Path? =
         relativeIndexPath(indexDirectory)?.let(root::resolve)
@@ -49,6 +80,8 @@ private fun relativeIndexPath(input: String): Path? {
 internal class GraphifyConfigurable(private val project: Project) : BoundConfigurable("Graphify") {
     override fun createPanel(): DialogPanel {
         val settings = project.service<GraphifySettings>()
+        val graphify = project.service<GraphifyProject>()
+        var token: javax.swing.JPasswordField? = null
         return panel {
             group("Индекс проекта") {
                 row("Каталог индекса:") {
@@ -65,7 +98,68 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                 checkBox("Уведомлять, когда граф требует обновления")
                     .bindSelected(settings::notificationsEnabled)
             }
-            onApply { project.service<GraphifyProject>().refreshNow() }
+            row {
+                checkBox("Автоматически обновлять индекс кода")
+                    .bindSelected(settings::autoUpdate)
+                    .comment("Обновление запускается при чистом рабочем дереве в области индексации.")
+            }
+            group("Локальный исполнитель") {
+                row("Python с Graphify:") {
+                    textField().bindText(settings::pythonPath)
+                        .comment("Абсолютный путь к Python с graphifyy 0.9.96.")
+                        .validationOnApply {
+                            if (runCatching { Path.of(it.text.trim()).isAbsolute }.getOrDefault(false)) null
+                            else error("Укажите абсолютный путь к Python.")
+                        }
+                }
+                row {
+                    button("Проверить исполнитель") { graphify.run("capabilities") }
+                }
+            }
+            group("Семантическая индексация") {
+                row("URL API:") {
+                    textField().bindText(settings::providerUrl)
+                        .comment("OpenAI-совместимый HTTPS URL. Пустое поле оставляет режим «Только код».")
+                        .validationOnApply {
+                            val text = it.text.trim()
+                            val uri = runCatching { URI(text) }.getOrNull()
+                            if (text.isEmpty() || uri?.scheme == "https" && uri.host != null &&
+                                uri.userInfo == null && uri.query == null && uri.fragment == null) null
+                            else error("Укажите HTTPS URL API без учётных данных или параметров.")
+                        }
+                }
+                row("Модель:") { textField().bindText(settings::providerModel) }
+                row("Тайм-аут запроса, с:") {
+                    textField().bindText(settings::providerTimeout).validationOnApply {
+                        if (it.text.trim().toIntOrNull() in 1..600) null else error("От 1 до 600 секунд.")
+                    }
+                }
+                row("Параллельные запросы:") {
+                    textField().bindText(settings::providerConcurrency).validationOnApply {
+                        if (it.text.trim().toIntOrNull() in 1..8) null else error("От 1 до 8 запросов.")
+                    }
+                }
+                row("Новый ключ API:") {
+                    passwordField().also { token = it.component }
+                        .comment("Сохраните изменения, чтобы записать ключ в хранилище паролей PhpStorm.")
+                }
+                row {
+                    button("Удалить сохранённый ключ") { graphify.storeToken(null) }
+                    button("Проверить сохранённый профиль") { graphify.run("test-provider") }
+                }
+            }
+            onIsModified { token?.password?.let { value ->
+                value.isNotEmpty().also { value.fill('\u0000') }
+            } ?: false }
+            onReset { token?.text = "" }
+            onApply {
+                token?.password?.let {
+                    if (it.isNotEmpty()) graphify.storeToken(String(it))
+                    it.fill('\u0000')
+                }
+                token?.text = ""
+                graphify.refreshNow()
+            }
         }
     }
 }

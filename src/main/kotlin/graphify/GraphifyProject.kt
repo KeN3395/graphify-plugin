@@ -1,6 +1,10 @@
 package graphify
 
 import com.google.gson.JsonParser
+import com.google.gson.JsonObject
+import com.intellij.ide.passwordSafe.PasswordSafe
+import com.intellij.openapi.ui.Messages
+import kotlinx.coroutines.Job
 import com.intellij.ide.BrowserUtil
 import com.intellij.ide.impl.isTrusted
 import com.intellij.notification.Notification
@@ -10,6 +14,8 @@ import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.openapi.wm.ToolWindowManager
@@ -32,6 +38,7 @@ internal data class GraphifySnapshot(
     val report: String = "",
     val log: String = "",
     val notificationKey: String? = null,
+    val canUpdateCode: Boolean = false,
 )
 
 @Service(Service.Level.PROJECT)
@@ -39,8 +46,70 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     private val mutableState = MutableStateFlow(GraphifySnapshot("Проверяю индекс…"))
     val state = mutableState.asStateFlow()
     private val refreshLock = Mutex()
+    private var credentialJob: Job? = null
     private var notification: Notification? = null
     private var lastKey: String? = null
+    private var autoAttempt: String? = null
+    private var operationJob: Job? = null
+    private val operationText = MutableStateFlow("")
+    val operationStatus = operationText.asStateFlow()
+
+    fun storeToken(token: String?) {
+        val endpoint = project.service<GraphifySettings>().providerUrl
+        if (endpoint.isBlank()) return
+        val previous = credentialJob
+        credentialJob = scope.launch(Dispatchers.IO) {
+            previous?.join()
+            PasswordSafe.instance.setPassword(providerCredentials(project, endpoint), token)
+        }
+    }
+
+    fun cancelOperation() { operationJob?.cancel() }
+
+    fun run(operation: String, data: JsonObject? = null, showResult: Boolean = true,
+            resultAction: ((JsonObject) -> Unit)? = null) {
+        if (!project.isTrusted() || operationJob?.isActive == true) return
+        val root = project.basePath?.let(Path::of) ?: return
+        val settings = project.service<GraphifySettings>()
+        val out = settings.indexPath(root) ?: return
+        val config = settings.state
+        operationText.value = "Graphify выполняет операцию…"
+        operationJob = scope.launch(Dispatchers.EDT) {
+            try {
+                credentialJob?.join()
+                val result = GraphifyRunner.execute(project, root, out, config, operation, data)
+                val state = result["state"].asString
+                val message = when (state) {
+                    "updated" -> "Индекс обновлён."
+                    "partial" -> "Документы в очереди: ${result["documents"]?.asInt ?: 0}.\nПроверьте профиль провайдера."
+                    "busy" -> "Индекс занят другой операцией Graphify."
+                    "dirty" -> "Сохраните изменения в Git или дождитесь окончания операции Git."
+                    "missing" -> "Индекс отсутствует. Выполните полный реиндекс."
+                    "reindex" -> "Изменилась область индексации. Выполните полный реиндекс."
+                    "code-first" -> "Сначала обновите индекс кода."
+                    "removed" -> "Индекс перемещён в резервную копию."
+                    "restored" -> "Индекс восстановлен."
+                    "failed" -> "Операция завершилась ошибкой. ${result["error"]?.asString.orEmpty()}"
+                    "ok" -> result["engine"]?.asString?.let { "Graphify $it доступен." } ?: "Операция выполнена."
+                    else -> "Операция завершена."
+                }
+                operationText.value = message
+                if (resultAction != null && state == "ok") {
+                    operationJob = null
+                    resultAction(result)
+                }
+                else if (showResult) Messages.showInfoMessage(project, message, "Graphify")
+            } catch (error: CancellationException) {
+                operationText.value = "Операция отменена."
+                throw error
+            } catch (_: Exception) {
+                operationText.value = "Исполнитель недоступен. Проверьте путь к Python в настройках."
+                if (showResult) Messages.showErrorDialog(project, operationText.value, "Graphify")
+            } finally {
+                refreshNow()
+            }
+        }
+    }
 
     fun start() {
         scope.launch {
@@ -70,9 +139,20 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                         .addAction(NotificationAction.createSimple("Открыть Graphify") {
                             ToolWindowManager.getInstance(project).getToolWindow("Graphify")?.activate(null)
                         })
-                        .also { it.notify(project) }
+                        .also {
+                            if (snapshot.canUpdateCode) it.addAction(NotificationAction.createSimple("Обновить код") {
+                                run("update-code")
+                            })
+                            it.notify(project)
+                        }
                 }
                 lastKey = key
+            }
+            if (!snapshot.canUpdateCode) autoAttempt = null
+            if (project.service<GraphifySettings>().autoUpdate && snapshot.canUpdateCode &&
+                autoAttempt != snapshot.notificationKey && operationJob?.isActive != true) {
+                autoAttempt = snapshot.notificationKey
+                run("update-code", showResult = false)
             }
         }
     }
@@ -85,7 +165,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         if (!Files.isDirectory(out)) return GraphifySnapshot("Индекс Graphify отсутствует.")
         if (!isInsideProject(root, out)) return GraphifySnapshot("Каталог индекса находится вне проекта.")
         val report = readArtifact(out, "GRAPH_REPORT.md", tail = false)
-        val log = readArtifact(out, "update.log", tail = true)
+        val log = listOf("update.log", "ide-update.log").mapNotNull { name ->
+            readArtifact(out, name, tail = true).takeIf(String::isNotEmpty)?.let { "$name\n$it" }
+        }.joinToString("\n\n")
         return try {
             val script = javaClass.getResourceAsStream("/engine/status.py")
                 ?.use { it.readBytes() } ?: error("missing engine")
@@ -106,7 +188,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "current" -> "Индекс актуален."
                     "dirty" -> "В области индексации есть незакоммиченные изменения."
                     "stale" -> "Индекс требует обновления."
-                    "reindex" -> "Коммит индекса отсутствует в истории Git. Нужен полный реиндекс."
+                    "reindex" -> "Область индексации или история Git изменилась. Нужен полный реиндекс."
                     "missing" -> "Индекс Graphify отсутствует."
                     else -> when (result["error"]?.asString) {
                         "ValueError", "JSONDecodeError", "TypeError", "KeyError" -> "Проверьте конфигурацию области и формат графа."
@@ -123,7 +205,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "Документация ожидает обновления.".takeIf { pending },
                 ).joinToString("\n")
                 val key = "${result["head"]}:$commit:$pending".takeIf { state == "stale" || state == "reindex" }
-                GraphifySnapshot(details, report, log, key)
+                GraphifySnapshot(details, report, log, key,
+                    state == "stale" && result["scoped_commit_changes"]?.asBoolean == true)
             } finally {
                 if (process.isAlive) process.destroyForcibly()
             }
@@ -147,6 +230,26 @@ internal class GraphifyProject(private val project: Project, private val scope: 
 
     private fun isInsideProject(root: Path, file: Path): Boolean =
         runCatching { file.toRealPath().startsWith(root.toRealPath()) }.getOrDefault(false)
+
+    fun openSource(node: JsonObject) {
+        if (!project.isTrusted()) return
+        val root = project.basePath?.let(Path::of) ?: return
+        val source = node["source_file"]?.takeUnless { it.isJsonNull }?.asString ?: return
+        scope.launch(Dispatchers.EDT) {
+            val path = withContext(Dispatchers.IO) {
+                runCatching { root.resolve(source).toRealPath() }.getOrNull()
+                    ?.takeIf { Files.isRegularFile(it) && isInsideProject(root, it) }
+            }
+            val file = path?.let { LocalFileSystem.getInstance().findFileByNioFile(it) }
+            if (file == null) {
+                Messages.showInfoMessage(project, "Исходник в проекте не найден.", "Graphify")
+                return@launch
+            }
+            val location = node["source_location"]?.takeUnless { it.isJsonNull }?.asString.orEmpty()
+            val line = Regex("[0-9]+").find(location)?.value?.toIntOrNull() ?: 1
+            OpenFileDescriptor(project, file, (line - 1).coerceAtLeast(0), 0).navigate(true)
+        }
+    }
 
     fun openGraph() {
         if (!project.isTrusted()) return

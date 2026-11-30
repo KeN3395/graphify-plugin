@@ -1,6 +1,12 @@
 package graphify
 
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
 import com.intellij.openapi.components.service
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.ide.CopyPasteManager
+import java.awt.datatransfer.StringSelection
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
@@ -18,6 +24,13 @@ import kotlinx.coroutines.launch
 import com.intellij.openapi.application.EDT
 import java.awt.BorderLayout
 import javax.swing.JButton
+import javax.swing.JLabel
+import javax.swing.JMenuItem
+import javax.swing.JComboBox
+import javax.swing.JTextField
+import javax.swing.JList
+import javax.swing.ListSelectionModel
+import javax.swing.JPopupMenu
 import javax.swing.JPanel
 import javax.swing.JTabbedPane
 
@@ -31,7 +44,41 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             addTab("Отчёт", JBScrollPane(report))
             addTab("Журнал", JBScrollPane(log))
         }
+        val operationStatus = JLabel()
         val actions = JPanel().apply {
+            add(JButton("Действия").apply {
+                addActionListener {
+                    JPopupMenu().apply {
+                        fun item(label: String, action: () -> Unit) {
+                            add(JMenuItem(label).apply { addActionListener { action() } })
+                        }
+                        item("Найти узел") {
+                            val query = Messages.showInputDialog(project, "Символ или файл", "Graphify", null)
+                            if (query != null) graphify.run("nodes", JsonObject().apply { addProperty("query", query) },
+                                resultAction = { showNodes(project, graphify, it) })
+                        }
+                        item("Запрос к графу") { showQuery(project, graphify) }
+                        item("Подключить MCP") {
+                            graphify.run("mcp", resultAction = { showMcp(project, it) })
+                        }
+                        item("Экспорт") { showExport(project, graphify) }
+                        item("Обновить код") { graphify.run("update-code") }
+                        item("Обновить документацию") { graphify.run("update-docs") }
+                        item("Область индексации") {
+                            graphify.run("scope", resultAction = { showScope(project, graphify, it) })
+                        }
+                        item("Повторить кластеризацию") { graphify.run("recluster") }
+                        item("Полный реиндекс") { graphify.run("rebuild") }
+                        item("Удалить индекс") {
+                            if (Messages.showYesNoDialog(
+                                    project, "Переместить индекс в резервную копию?", "Graphify", null
+                                ) == Messages.YES) graphify.run("remove")
+                        }
+                        item("Восстановить удалённый индекс") { graphify.run("restore") }
+                        item("Отменить текущую операцию") { graphify.cancelOperation() }
+                    }.show(this, 0, height)
+                }
+            })
             add(JButton("Проверить").apply { addActionListener { graphify.refreshNow() } })
             add(JButton("Настройки").apply {
                 addActionListener {
@@ -44,18 +91,143 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             border = JBUI.Borders.empty(8)
             add(status, BorderLayout.NORTH)
             add(tabs, BorderLayout.CENTER)
-            add(actions, BorderLayout.SOUTH)
+            add(JPanel(BorderLayout()).apply {
+                add(operationStatus, BorderLayout.NORTH)
+                add(actions, BorderLayout.SOUTH)
+            }, BorderLayout.SOUTH)
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
         val content = ContentFactory.getInstance().createContent(panel, "", false)
         content.setDisposer { scope.cancel() }
         toolWindow.contentManager.addContent(content)
+        scope.launch { graphify.operationStatus.collect { operationStatus.text = it } }
         scope.launch {
             graphify.state.collect {
                 replaceText(status, it.status)
                 replaceText(report, it.report.ifEmpty { "Отчёт отсутствует." })
                 replaceText(log, it.log.ifEmpty { "Журнал отсутствует." })
             }
+        }
+    }
+
+    private fun showNodes(project: Project, graphify: GraphifyProject, result: JsonObject) {
+        val nodes = result["nodes"].asJsonArray.map { it.asJsonObject }
+        val items = nodes.map { node ->
+            val name = node["label"].asString
+            val group = node["community_name"].takeUnless { it == null || it.isJsonNull }?.asString.orEmpty()
+            "$name · $group"
+        }
+        val list = JList(items.toTypedArray()).apply {
+            selectionMode = ListSelectionModel.SINGLE_SELECTION
+            if (nodes.isNotEmpty()) selectedIndex = 0
+        }
+        if (nodes.isEmpty()) {
+            Messages.showInfoMessage(project, "Узлы не найдены.", "Graphify")
+            return
+        }
+        val dialog = object : DialogWrapper(project) {
+            init {
+                title = "Узлы Graphify"
+                setOKButtonText("Открыть исходник")
+                init()
+            }
+
+            override fun createCenterPanel() = JBScrollPane(list).apply {
+                preferredSize = JBUI.size(540, 300)
+            }
+        }
+        if (dialog.showAndGet() && list.selectedIndex >= 0) graphify.openSource(nodes[list.selectedIndex])
+    }
+
+    private fun showQuery(project: Project, graphify: GraphifyProject) {
+        val kinds = linkedMapOf("Поиск по графу" to "query", "Связи узла" to "explain",
+            "Обратные зависимости" to "affected", "Путь между узлами" to "path", "Диагностика" to "diagnose")
+        val kind = JComboBox(kinds.keys.toTypedArray())
+        val first = JTextField(40)
+        val second = JTextField(40)
+        val dialog = object : DialogWrapper(project) {
+            init {
+                title = "Запрос к графу"
+                init()
+            }
+
+            override fun createCenterPanel() = JPanel().apply {
+                layout = javax.swing.BoxLayout(this, javax.swing.BoxLayout.Y_AXIS)
+                add(kind)
+                add(JLabel("Запрос или начальный узел").apply { labelFor = first })
+                add(first)
+                add(JLabel("Конечный узел для поиска пути").apply { labelFor = second })
+                add(second)
+            }
+        }
+        if (dialog.showAndGet()) graphify.run("navigate", JsonObject().apply {
+            addProperty("kind", kinds[kind.selectedItem as String])
+            addProperty("first", first.text)
+            addProperty("second", second.text)
+        }, resultAction = { showText(project, "Результат Graphify", it["text"].asString) })
+    }
+
+    private fun showMcp(project: Project, result: JsonObject) {
+        val configuration = com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(result["config"])
+        val tools = result["tools"].asJsonArray.joinToString(", ") { it.asString }
+        if (showText(project, "Graphify MCP · stdio", "Проверка пройдена. Инструменты: $tools\n\n$configuration",
+                "Скопировать конфигурацию")) {
+            CopyPasteManager.getInstance().setContents(StringSelection(configuration))
+        }
+    }
+
+    private fun showExport(project: Project, graphify: GraphifyProject) {
+        val kinds = arrayOf("html", "svg", "graphml", "obsidian", "wiki", "callflow-html")
+        val kind = Messages.showEditableChooseDialog("Формат экспорта", "Graphify", null, kinds, kinds[0], null)
+        if (kind in kinds) graphify.run("export", JsonObject().apply { addProperty("kind", kind) },
+            resultAction = { showText(project, "Экспорт Graphify", it["path"].asString) })
+    }
+
+    private fun showText(project: Project, heading: String, value: String, action: String = "Готово"): Boolean {
+        val area = readOnlyText().apply { text = value; caretPosition = 0 }
+        return object : DialogWrapper(project) {
+            init {
+                title = heading
+                setOKButtonText(action)
+                init()
+            }
+
+            override fun createCenterPanel() = JBScrollPane(area).apply {
+                preferredSize = JBUI.size(640, 400)
+            }
+        }.showAndGet()
+    }
+
+    private fun showScope(project: Project, graphify: GraphifyProject, result: JsonObject) {
+        val include = JBTextArea(result["include_roots"].asJsonArray.joinToString("\n") { it.asString }, 4, 45)
+        val exclude = JBTextArea(result["exclude"].asJsonArray.joinToString("\n") { it.asString }, 4, 45)
+        val preview = readOnlyText().apply {
+            rows = 8
+            text = result["preview"].asJsonArray.joinToString("\n") { it.asString }
+        }
+        val dialog = object : DialogWrapper(project) {
+            init {
+                title = "Область индексации Graphify"
+                init()
+            }
+            override fun createCenterPanel() = JPanel().apply {
+                layout = javax.swing.BoxLayout(this, javax.swing.BoxLayout.Y_AXIS)
+                add(JLabel("Каталоги относительно корня, по одному на строку").apply { labelFor = include })
+                add(JBScrollPane(include))
+                add(JLabel("Шаблоны исключений, по одному на строку").apply { labelFor = exclude })
+                add(JBScrollPane(exclude))
+                add(JLabel("Текущая область · файлов: ${result["count"].asInt}"))
+                add(JBScrollPane(preview))
+            }
+        }
+        if (dialog.showAndGet()) {
+            fun lines(text: String) = JsonArray().apply {
+                text.lineSequence().map(String::trim).filter(String::isNotEmpty).forEach { add(it) }
+            }
+            graphify.run("save-scope", JsonObject().apply {
+                add("include_roots", lines(include.text))
+                add("exclude", lines(exclude.text))
+            })
         }
     }
 
