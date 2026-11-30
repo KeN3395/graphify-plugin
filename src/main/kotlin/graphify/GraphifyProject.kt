@@ -1,0 +1,166 @@
+package graphify
+
+import com.google.gson.JsonParser
+import com.intellij.ide.BrowserUtil
+import com.intellij.ide.impl.isTrusted
+import com.intellij.notification.Notification
+import com.intellij.notification.NotificationAction
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
+import com.intellij.openapi.application.EDT
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.startup.ProjectActivity
+import com.intellij.openapi.wm.ToolWindowManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.TimeUnit
+
+internal data class GraphifySnapshot(
+    val status: String,
+    val report: String = "",
+    val log: String = "",
+    val notificationKey: String? = null,
+)
+
+@Service(Service.Level.PROJECT)
+internal class GraphifyProject(private val project: Project, private val scope: CoroutineScope) {
+    private val mutableState = MutableStateFlow(GraphifySnapshot("Проверяю индекс…"))
+    val state = mutableState.asStateFlow()
+    private val refreshLock = Mutex()
+    private var notification: Notification? = null
+    private var lastKey: String? = null
+
+    fun start() {
+        scope.launch {
+            while (true) {
+                refresh()
+                delay(15_000)
+            }
+        }
+    }
+
+    fun refreshNow() {
+        scope.launch { refresh() }
+    }
+
+    private suspend fun refresh() = refreshLock.withLock {
+        val trusted = withContext(Dispatchers.EDT) { project.isTrusted() }
+        val snapshot = if (trusted) withContext(Dispatchers.IO) { readSnapshot() }
+        else GraphifySnapshot("Проверка доступна в доверенном проекте.")
+        withContext(Dispatchers.EDT) {
+            mutableState.value = snapshot
+            val key = snapshot.notificationKey
+            if (lastKey != key) {
+                notification?.expire()
+                notification = key?.let {
+                    NotificationGroupManager.getInstance().getNotificationGroup("Graphify")
+                        .createNotification("Граф требует обновления", snapshot.status, NotificationType.WARNING)
+                        .addAction(NotificationAction.createSimple("Открыть Graphify") {
+                            ToolWindowManager.getInstance(project).getToolWindow("Graphify")?.activate(null)
+                        })
+                        .also { it.notify(project) }
+                }
+                lastKey = key
+            }
+        }
+    }
+
+    private fun readSnapshot(): GraphifySnapshot {
+        val root = project.basePath?.let { Path.of(it) }
+            ?: return GraphifySnapshot("Каталог проекта отсутствует.")
+        val out = root.resolve(".agents/graphify")
+        if (!Files.isDirectory(out)) return GraphifySnapshot("Индекс Graphify отсутствует.")
+        if (!isInsideProject(root, out)) return GraphifySnapshot("Каталог индекса находится вне проекта.")
+        val report = readArtifact(out, "GRAPH_REPORT.md", tail = false)
+        val log = readArtifact(out, "update.log", tail = true)
+        return try {
+            val script = javaClass.getResourceAsStream("/engine/status.py")
+                ?.use { it.readBytes() } ?: error("missing engine")
+            val process = ProcessBuilder("/usr/bin/python3", "-", "check",
+                "--root", root.toString(), "--out", out.toString())
+                .directory(root.toFile())
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+            try {
+                process.outputStream.use { it.write(script) }
+                if (!process.waitFor(20, TimeUnit.SECONDS)) error("status timeout")
+                val result = process.inputStream.bufferedReader().use {
+                    JsonParser.parseReader(it).asJsonObject
+                }
+                check(result["protocol"]?.asInt == 1)
+                val state = result["state"].asString
+                val summary = when (state) {
+                    "current" -> "Индекс актуален."
+                    "dirty" -> "В области индексации есть незакоммиченные изменения."
+                    "stale" -> "Индекс требует обновления."
+                    "reindex" -> "Коммит индекса отсутствует в истории Git. Нужен полный реиндекс."
+                    "missing" -> "Индекс Graphify отсутствует."
+                    else -> when (result["error"]?.asString) {
+                        "ValueError", "JSONDecodeError", "TypeError", "KeyError" -> "Проверьте конфигурацию области и формат графа."
+                        "CalledProcessError" -> "Git не смог проверить состояние индекса."
+                        "TimeoutExpired" -> "Git не ответил вовремя."
+                        else -> "Проверка индекса завершилась ошибкой."
+                    }
+                }
+                val commit = result["indexed_commit"]?.asString
+                val pending = result["documents_pending"]?.asBoolean == true
+                val details = listOfNotNull(
+                    summary,
+                    commit?.let { "Индекс: ${it.take(9)} · узлов: ${result["nodes"].asInt} · связей: ${result["links"].asInt}" },
+                    "Документация ожидает обновления.".takeIf { pending },
+                ).joinToString("\n")
+                val key = "${result["head"]}:$commit:$pending".takeIf { state == "stale" || state == "reindex" }
+                GraphifySnapshot(details, report, log, key)
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            GraphifySnapshot("Проверка индекса завершилась ошибкой.", report, log)
+        }
+    }
+
+    private fun readArtifact(out: Path, name: String, tail: Boolean): String =
+        runCatching {
+            val file = out.resolve(name)
+            if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return ""
+            java.io.RandomAccessFile(file.toFile(), "r").use {
+                val size = minOf(it.length(), 256_000).toInt()
+                if (tail) it.seek(it.length() - size)
+                ByteArray(size).also(it::readFully).toString(Charsets.UTF_8)
+            }
+        }.getOrDefault("")
+
+    private fun isInsideProject(root: Path, file: Path): Boolean =
+        runCatching { file.toRealPath().startsWith(root.toRealPath()) }.getOrDefault(false)
+
+    fun openGraph() {
+        if (!project.isTrusted()) return
+        val base = project.basePath ?: return
+        val root = Path.of(base)
+        val file = root.resolve(".agents/graphify/graph.html")
+        scope.launch {
+            val available = withContext(Dispatchers.IO) { Files.isRegularFile(file) && isInsideProject(root, file) }
+            if (available) withContext(Dispatchers.EDT) { BrowserUtil.browse(file.toUri()) }
+        }
+    }
+}
+
+internal class GraphifyStartup : ProjectActivity {
+    override suspend fun execute(project: Project) {
+        project.service<GraphifyProject>().start()
+    }
+}

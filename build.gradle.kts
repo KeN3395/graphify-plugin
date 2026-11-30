@@ -1,0 +1,33 @@
+plugins {
+    kotlin("jvm") version "2.3.0"
+    id("org.jetbrains.intellij.platform") version "2.20.1"
+}
+
+group = "graphify"
+version = "0.1.0"
+
+repositories {
+    mavenCentral()
+    intellijPlatform { defaultRepositories() }
+}
+
+dependencies {
+    intellijPlatform {
+        local(providers.gradleProperty("phpStormPath").orElse("/Applications/PhpStorm.app"))
+    }
+}
+
+kotlin { jvmToolchain(25) }
+
+intellijPlatform {
+    pluginConfiguration {
+        ideaVersion {
+            sinceBuild = "263"
+            untilBuild = "263.*"
+        }
+    }
+}
+
+tasks.processResources {
+    from("engine/status.py") { into("engine") }
+}
