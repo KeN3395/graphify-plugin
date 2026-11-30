@@ -6,7 +6,8 @@
     <depends>com.intellij.modules.platform</depends>
     <depends optional="true" config-file="graphify-git.xml">Git4Idea</depends>
     <extensions defaultExtensionNs="com.intellij">
-        <toolWindow id="Graphify" anchor="right" factoryClass="graphify.GraphifyWindow"/>
+        <toolWindow id="Graphify" anchor="right" icon="/icons/graphify.svg" factoryClass="graphify.GraphifyWindow"/>
+        <iconMapper mappingFile="GraphifyIconMappings.json"/>
         <postStartupActivity implementation="graphify.GraphifyStartup"/>
         <projectConfigurable parentId="tools" id="graphify.localindex.settings" displayName="Graphify"
                              instance="graphify.GraphifyConfigurable" nonDefaultProject="true"/>
