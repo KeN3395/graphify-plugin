@@ -1,6 +1,7 @@
 package graphify
 
 import com.intellij.openapi.components.service
+import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindow
@@ -32,6 +33,11 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         }
         val actions = JPanel().apply {
             add(JButton("Проверить").apply { addActionListener { graphify.refreshNow() } })
+            add(JButton("Настройки").apply {
+                addActionListener {
+                    ShowSettingsUtil.getInstance().showSettingsDialog(project, GraphifyConfigurable::class.java)
+                }
+            })
             add(JButton("Открыть граф").apply { addActionListener { graphify.openGraph() } })
         }
         val panel = JPanel(BorderLayout(JBUI.scale(8), JBUI.scale(8))).apply {

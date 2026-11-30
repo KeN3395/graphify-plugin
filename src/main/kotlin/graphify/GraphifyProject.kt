@@ -61,7 +61,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         else GraphifySnapshot("Проверка доступна в доверенном проекте.")
         withContext(Dispatchers.EDT) {
             mutableState.value = snapshot
-            val key = snapshot.notificationKey
+            val key = snapshot.notificationKey.takeIf { project.service<GraphifySettings>().notificationsEnabled }
             if (lastKey != key) {
                 notification?.expire()
                 notification = key?.let {
@@ -80,7 +80,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     private fun readSnapshot(): GraphifySnapshot {
         val root = project.basePath?.let { Path.of(it) }
             ?: return GraphifySnapshot("Каталог проекта отсутствует.")
-        val out = root.resolve(".agents/graphify")
+        val out = project.service<GraphifySettings>().indexPath(root)
+            ?: return GraphifySnapshot("Укажите каталог индекса в настройках Graphify.")
         if (!Files.isDirectory(out)) return GraphifySnapshot("Индекс Graphify отсутствует.")
         if (!isInsideProject(root, out)) return GraphifySnapshot("Каталог индекса находится вне проекта.")
         val report = readArtifact(out, "GRAPH_REPORT.md", tail = false)
@@ -151,7 +152,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         if (!project.isTrusted()) return
         val base = project.basePath ?: return
         val root = Path.of(base)
-        val file = root.resolve(".agents/graphify/graph.html")
+        val file = project.service<GraphifySettings>().indexPath(root)?.resolve("graph.html") ?: return
         scope.launch {
             val available = withContext(Dispatchers.IO) { Files.isRegularFile(file) && isInsideProject(root, file) }
             if (available) withContext(Dispatchers.EDT) { BrowserUtil.browse(file.toUri()) }
