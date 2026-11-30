@@ -170,3 +170,27 @@ class GraphifyLifecycleTest(unittest.TestCase):
         with patch("graphify.extract.extract", side_effect=change_head):
             self.assertEqual(self.run_operation("rebuild")["state"], "dirty")
         self.assertEqual((self.out / "graph.json").read_bytes(), old_graph)
+
+
+class BackupHistoryTest(unittest.TestCase):
+    def test_retention_and_restore_by_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            unrelated = out / ".graphify-backup-user-files"
+            unrelated.mkdir()
+            for commit in ("one", "two", "three"):
+                (out / "graph.json").write_text(json.dumps({
+                    "built_at_commit": commit, "nodes": [], "links": [],
+                }))
+                runner.backup_index(out)
+            runner.prune_backups(out, 2)
+            backups = runner.backup_history(out)
+            self.assertEqual([entry["commit"] for entry in backups], ["three", "two"])
+            runner.restore_index(out, backups[1]["id"])
+            self.assertEqual(json.loads((out / "graph.json").read_text())["built_at_commit"], "two")
+            self.assertTrue(unrelated.is_dir())
+
+    def test_restore_rejects_unknown_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                runner.restore_index(Path(directory), "../graph.json")

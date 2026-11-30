@@ -30,6 +30,7 @@ internal class GraphifySettings :
         val providerTimeout: String = "60",
         val providerConcurrency: String = "1",
         val autoUpdate: Boolean = false,
+        val backupRetention: String = "5",
     )
 
     var indexDirectory: String
@@ -63,6 +64,10 @@ internal class GraphifySettings :
     var autoUpdate: Boolean
         get() = state.autoUpdate
         set(value) { updateState { it.copy(autoUpdate = value) } }
+
+    var backupRetention: String
+        get() = state.backupRetention
+        set(value) { updateState { it.copy(backupRetention = value.trim()) } }
 
     fun indexPath(root: Path): Path? =
         relativeIndexPath(indexDirectory)?.let(root::resolve)
@@ -103,6 +108,13 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                     .bindSelected(settings::autoUpdate)
                     .comment("Обновление запускается при чистом рабочем дереве в области индексации.")
             }
+            row("Хранить версий индекса:") {
+                textField().bindText(settings::backupRetention)
+                    .comment("От 1 до 100. Лимит применяется при создании следующей копии.")
+                    .validationOnApply {
+                        if (it.text.trim().toIntOrNull() in 1..100) null else error("Введите число от 1 до 100.")
+                    }
+            }
             group("Локальный исполнитель") {
                 row("Python с Graphify:") {
                     textField().bindText(settings::pythonPath)
@@ -113,7 +125,10 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                         }
                 }
                 row {
-                    button("Проверить исполнитель") { graphify.run("capabilities") }
+                    button("Мастер окружения") {
+                        graphify.run("capabilities", resultAction = { showEnvironmentWizard(project, it) })
+                    }.comment("Проверяет сохранённый путь к Python и предлагает команду установки компонентов.")
+
                 }
             }
             group("Семантическая индексация") {

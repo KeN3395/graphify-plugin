@@ -35,7 +35,7 @@ internal object GraphifyRunner {
             Files.writeString(input, data?.toString().orEmpty())
             val builder = ProcessBuilder(
                 python.toString(), "-E", temp.resolve("runner.py").toString(), operation,
-                "--root", root.toString(), "--out", out.toString(),
+                "--root", root.toString(), "--out", out.toString(), "--keep-backups", settings.backupRetention,
             ).directory(root.toFile())
                 .redirectInput(input.toFile())
                 .redirectOutput(output.toFile())

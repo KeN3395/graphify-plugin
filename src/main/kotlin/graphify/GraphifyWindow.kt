@@ -74,7 +74,9 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                                     project, "Переместить индекс в резервную копию?", "Graphify", null
                                 ) == Messages.YES) graphify.run("remove")
                         }
-                        item("Восстановить удалённый индекс") { graphify.run("restore") }
+                        item("История и восстановление индекса") {
+                            graphify.run("backups", resultAction = { showBackups(project, graphify, it) })
+                        }
                         item("Отменить текущую операцию") { graphify.cancelOperation() }
                     }.show(this, 0, height)
                 }
@@ -107,6 +109,54 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 replaceText(report, it.report.ifEmpty { "Отчёт отсутствует." })
                 replaceText(log, it.log.ifEmpty { "Журнал отсутствует." })
             }
+        }
+    }
+
+    private fun showBackups(project: Project, graphify: GraphifyProject, result: JsonObject) {
+        val backups = result["backups"].asJsonArray.map { it.asJsonObject }
+        if (backups.isEmpty()) {
+            Messages.showInfoMessage(project, "Резервных копий пока нет.", "Graphify")
+            return
+        }
+        val labels = backups.map { backup ->
+            val time = runCatching {
+                java.time.OffsetDateTime.parse(backup["created"].asString)
+                    .atZoneSameInstant(java.time.ZoneId.systemDefault())
+                    .format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss"))
+            }.getOrDefault(backup["created"].asString)
+            val commit = backup["commit"].takeUnless { it == null || it.isJsonNull }?.asString?.take(9) ?: "—"
+            val scope = if (backup["scope_matches"].asBoolean) "область совпадает" else "область отличается"
+            "$time · $commit · узлов ${backup["nodes"].asInt} · $scope · soo-deep ${backup["soo_deep_nodes"].asInt}"
+        }
+        val list = JList(labels.toTypedArray()).apply {
+            selectionMode = ListSelectionModel.SINGLE_SELECTION
+            selectedIndex = 0
+        }
+        val details = readOnlyText().apply { rows = 4 }
+        fun updateDetails() {
+            val backup = backups.getOrNull(list.selectedIndex) ?: return
+            val roots = backup["include_roots"]?.asJsonArray?.joinToString(", ") { it.asString }
+            val exclude = backup["exclude"]?.asJsonArray?.joinToString(", ") { it.asString }
+            details.text = "Каталоги: ${roots ?: "не записаны"}\nИсключения: ${exclude?.ifEmpty { "нет" } ?: "не записаны"}"
+            details.caretPosition = 0
+        }
+        list.addListSelectionListener { updateDetails() }
+        updateDetails()
+        val dialog = object : DialogWrapper(project) {
+            init {
+                title = "История индекса Graphify"
+                setOKButtonText("Восстановить выбранную")
+                init()
+            }
+
+            override fun createCenterPanel() = JPanel(BorderLayout()).apply {
+                add(JBScrollPane(list).apply { preferredSize = JBUI.size(690, 260) }, BorderLayout.CENTER)
+                add(JBScrollPane(details), BorderLayout.SOUTH)
+            }
+        }
+        if (dialog.showAndGet() && list.selectedIndex >= 0) {
+            val backup = backups[list.selectedIndex]
+            graphify.run("restore", JsonObject().apply { addProperty("id", backup["id"].asString) })
         }
     }
 

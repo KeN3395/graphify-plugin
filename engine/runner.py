@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import uuid
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -20,7 +21,7 @@ from status import check, git, git_pathspec, visible_changes, working_changes
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "graph.json")
 OPERATIONS = ("check", "scope", "save-scope", "update-code", "update-docs",
-              "test-provider", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
+              "test-provider", "backups", "prune-backups", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
 
 
 class Cancelled(BaseException):
@@ -67,7 +68,20 @@ def scope_fingerprint(out):
 
 
 def backup_index(out, remove=False):
-    validate_graph(out / "graph.json")
+    graph = validate_graph(out / "graph.json")
+    scope_file = out / "scope.json"
+    try:
+        scope = json.loads(scope_file.read_text(encoding="utf-8")) if scope_file.is_file() else {}
+    except (OSError, ValueError):
+        scope = {}
+    if not isinstance(scope, dict):
+        scope = {}
+    metadata = {
+        "commit": graph.get("built_at_commit"), "nodes": len(graph["nodes"]),
+        "soo_deep_nodes": sum(node.get("enrichment") == "soo-deep" for node in graph["nodes"]),
+        "include_roots": scope.get("include_roots", ["."]),
+        "exclude": scope.get("exclude", []),
+    }
     name = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f") + "-" + uuid.uuid4().hex[:8]
     backup = out / (".graphify-backup-" + name)
     with tempfile.TemporaryDirectory(prefix=".backup-stage-", dir=out) as directory:
@@ -76,6 +90,7 @@ def backup_index(out, remove=False):
             if (out / artifact).is_file():
                 shutil.copy2(out / artifact, staged / artifact)
         (staged / "scope.hash").write_text(scope_fingerprint(out))
+        (staged / "snapshot.json").write_text(json.dumps(metadata), encoding="utf-8")
         if (out / ".scope_changed").is_file():
             (staged / ".scope_changed").touch()
         os.replace(staged, backup)
@@ -85,13 +100,55 @@ def backup_index(out, remove=False):
     return backup
 
 
-def restore_index(out):
-    backups = sorted((p for p in out.glob(".graphify-backup-*")
-                      if not p.is_symlink() and (p / "graph.json").is_file()),
-                     key=lambda p: p.name, reverse=True)
-    if not backups:
+def backup_paths(out):
+    pattern = re.compile(r"\.graphify-backup-(?:[0-9]{20}-[0-9a-f]{8}|[a-z0-9_]{8})")
+    return sorted((p for p in out.glob(".graphify-backup-*")
+                   if pattern.fullmatch(p.name) and p.is_dir() and not p.is_symlink()
+                   and (p / "scope.hash").is_file() and not (p / "scope.hash").is_symlink()
+                   and (p / "graph.json").is_file() and not (p / "graph.json").is_symlink()),
+                  key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+
+
+def backup_history(out):
+    result = []
+    for path in backup_paths(out):
+        try:
+            metadata_file = path / "snapshot.json"
+            if metadata_file.is_file() and not metadata_file.is_symlink():
+                metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
+            else:
+                graph = validate_graph(path / "graph.json")
+                metadata = {
+                    "commit": graph.get("built_at_commit"), "nodes": len(graph["nodes"]),
+                    "soo_deep_nodes": sum(node.get("enrichment") == "soo-deep" for node in graph["nodes"]),
+                }
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+        result.append({
+            **metadata,
+            "id": path.name,
+            "created": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
+            "scope_matches": (path / "scope.hash").read_text() == scope_fingerprint(out)
+                             and not (path / ".scope_changed").exists(),
+        })
+    return result
+
+
+def prune_backups(out, keep):
+    if type(keep) is not int or not 1 <= keep <= 100:
+        raise ValueError("invalid backup retention")
+    for path in backup_paths(out)[keep:]:
+        # Only remove directories made of known snapshot files.
+        allowed = {*ARTIFACTS, "scope.hash", ".scope_changed", "snapshot.json"}
+        if all(file.name in allowed and not file.is_symlink() and file.is_file() for file in path.iterdir()):
+            shutil.rmtree(path)
+
+
+def restore_index(out, snapshot_id=None, *, root=None, keep=5):
+    paths = backup_paths(out)
+    source = next((path for path in paths if snapshot_id is None or path.name == snapshot_id), None)
+    if source is None:
         raise ValueError("backup unavailable")
-    source = backups[0]
     with tempfile.TemporaryDirectory(dir=out) as staging:
         staged = Path(staging)
         for name in ARTIFACTS:
@@ -103,7 +160,10 @@ def restore_index(out):
             recorded.read_text() != scope_fingerprint(out)
         ):
             (staged / ".scope_changed").touch()
+        if root is not None and (out / "graph.json").exists():
+            backup_index(out)
         publish(staged, out, ARTIFACTS + (".scope_changed",))
+        prune_backups(out, keep)
 
 
 def scope_paths(root, entries, *, require_existing=True):
@@ -173,7 +233,7 @@ def check_knowledge_sources(root, out, scope):
     return warnings
 
 
-def update_index(root, out, operation, scope, paths):
+def update_index(root, out, operation, scope, paths, keep=5):
     from graphify.analyze import god_nodes, surprising_connections, suggest_questions
     from graphify.build import _is_ast_tier, build_merge
     from graphify.cluster import cluster, remap_communities_to_previous, score_all
@@ -329,9 +389,10 @@ def update_index(root, out, operation, scope, paths):
             return {"state": "dirty"}
         if pending:
             (staged / "needs_update").touch()
-        if rebuild and (out / "graph.json").is_file():
+        if (out / "graph.json").is_file():
             backup_index(out)
         publish(staged, out)
+        prune_backups(out, keep)
         if rebuild:
             (out / ".scope_changed").unlink(missing_ok=True)
         return {"state": "partial" if pending else "updated", "documents": len(documents) if pending else 0,
@@ -428,7 +489,7 @@ def graph_tools(root, out, operation, data):
             "config": {"mcpServers": {"graphify": {"command": sys.executable, "args": args, "env": env}}}}
 
 
-def execute(root, out, operation, data):
+def execute(root, out, operation, data, keep=5):
     if operation == "check":
         return check(root, out)
     from graphify.watch import _rebuild_lock
@@ -440,15 +501,19 @@ def execute(root, out, operation, data):
             return {"state": "busy"}
         if operation in ("nodes", "navigate", "export", "mcp"):
             return graph_tools(root, out, operation, data)
+        if operation == "backups":
+            return {"state": "ok", "backups": backup_history(out)}
+        if operation == "prune-backups":
+            prune_backups(out, keep)
+            return {"state": "ok"}
         if operation == "remove":
             if not (out / "graph.json").is_file():
                 return {"state": "missing"}
             backup_index(out, remove=True)
+            prune_backups(out, keep)
             return {"state": "removed"}
         if operation == "restore":
-            if (out / "graph.json").exists():
-                raise ValueError("remove active index before restoring")
-            restore_index(out)
+            restore_index(out, (data or {}).get("id"), root=root, keep=keep)
             return {"state": "restored"}
         if operation == "save-scope":
             scope_file = out / "scope.json"
@@ -478,7 +543,7 @@ def execute(root, out, operation, data):
                 doc = fixture / "fixture.md"
                 doc.write_text("# Example\nA gardener waters a rose every morning.\n")
                 return {"state": "ok" if extract_documents(fixture, fixture, [doc]) else "failed"}
-        return update_index(root, out, operation, scope, paths)
+        return update_index(root, out, operation, scope, paths, keep)
 
 
 def cancel(*_):
@@ -505,6 +570,7 @@ def log_operation(out, operation, result):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=(*OPERATIONS, "capabilities"))
+    parser.add_argument("--keep-backups", type=int, choices=range(1, 101), default=5)
     parser.add_argument("--root", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
@@ -512,7 +578,22 @@ def main():
     out = None
     try:
         if args.operation == "capabilities":
-            result = {"state": "ok", "operations": OPERATIONS, "engine": version("graphifyy")}
+            from importlib.metadata import PackageNotFoundError
+            from importlib.util import find_spec
+            try:
+                engine = version("graphifyy")
+            except PackageNotFoundError:
+                engine = None
+            result = {"state": "ok", "operations": OPERATIONS, "engine": engine,
+                      "supported": engine == "0.9.96", "required": "0.9.96",
+                      "python": sys.executable, "python_version": sys.version.split()[0],
+                      "mcp": find_spec("mcp") is not None,
+                      "project_mcp": bool(args.root and args.out and
+                          args.out.resolve().is_relative_to(args.root.resolve()) and
+                          not (args.out / "mcp-deps").is_symlink() and
+                          (args.out / "mcp-deps" / "mcp" / "__init__.py").is_file()),
+                      "pip": find_spec("pip") is not None, "openai": find_spec("openai") is not None,
+                      "svg": find_spec("matplotlib") is not None}
         else:
             root = args.root.resolve(strict=True)
             destination = args.out.resolve()
@@ -521,11 +602,11 @@ def main():
                 raise ValueError("index must use a dedicated directory")
             out = destination
             os.environ["GRAPHIFY_OUT"] = str(out)
-            data = json.load(sys.stdin) if args.operation in ("save-scope", "nodes", "navigate", "export") else None
+            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "nodes", "navigate", "export", "restore") and not sys.stdin.isatty() else None
             if args.operation != "check" and version("graphifyy") != "0.9.96":
                 raise ValueError("unsupported Graphify version")
             with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-                result = execute(root, out, args.operation, data)
+                result = execute(root, out, args.operation, data, args.keep_backups)
     except (Cancelled, KeyboardInterrupt):
         result = {"state": "cancelled"}
     except Exception as error:
