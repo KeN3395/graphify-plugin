@@ -9,7 +9,8 @@ import subprocess
 def git(root, *args):
     return subprocess.run(
         ["git", "-c", "core.fsmonitor=false", "--no-optional-locks", *args], cwd=root, capture_output=True,
-        check=True, timeout=15, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        check=True, timeout=15, env={**{k: v for k, v in os.environ.items() if not k.startswith("OPENAI_")},
+                                "GIT_NO_LAZY_FETCH": "1"},
     ).stdout
 
 
@@ -26,9 +27,9 @@ def check(root, out):
         return state
 
     scope_path = out / "scope.json"
-    if scope_path.is_symlink() or not scope_path.is_file():
+    if scope_path.is_symlink():
         raise ValueError("invalid scope file")
-    scope = json.loads(scope_path.read_text(encoding="utf-8"))
+    scope = json.loads(scope_path.read_text(encoding="utf-8")) if scope_path.is_file() else {"include_roots": ["."]}
     paths = [
         str((root / entry).resolve().relative_to(root))
         for entry in scope["include_roots"]
@@ -54,7 +55,8 @@ def check(root, out):
     changed = indexed != head and bool(git(root, "diff", "--name-only", "-z", indexed, head, *pathspec))
     pending = (out / "needs_update").is_file()
     state.update(
-        state="dirty" if dirty else "stale" if changed or pending else "current",
+        state="dirty" if dirty else "reindex" if (out / ".scope_changed").exists()
+        else "stale" if changed or pending else "current",
         indexed_commit=indexed, head=head, documents_pending=pending,
         scoped_commit_changes=changed, nodes=len(graph["nodes"]), links=len(graph["links"]),
     )

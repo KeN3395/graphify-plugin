@@ -1,0 +1,530 @@
+"""Structured Graphify operations for the PhpStorm plugin."""
+import argparse
+from contextlib import redirect_stdout, redirect_stderr
+from importlib.metadata import version
+import hashlib
+from datetime import datetime, timezone
+import uuid
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+from status import check, git
+
+ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
+             "needs_update", "graph.json")
+OPERATIONS = ("check", "scope", "save-scope", "update-code", "update-docs",
+              "test-provider", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
+
+
+class Cancelled(BaseException):
+    pass
+
+
+def validate_graph(file):
+    graph = json.loads(file.read_text(encoding="utf-8"))
+    ids = {node["id"] for node in graph["nodes"]}
+    if len(ids) != len(graph["nodes"]) or any(
+        edge["source"] not in ids or edge["target"] not in ids for edge in graph["links"]
+    ):
+        raise ValueError("invalid graph links")
+    return graph
+
+
+def publish(staged, out, names=ARTIFACTS):
+    """Publish known files, restoring the previous versions upon failure."""
+    with tempfile.TemporaryDirectory(prefix=".rollback-", dir=out) as temp:
+        rollback = Path(temp)
+        for name in names:
+            if (out / name).is_file():
+                shutil.copy2(out / name, rollback / name)
+        changed = []
+        try:
+            for name in names:
+                changed.append(name)
+                if (staged / name).is_file():
+                    os.replace(staged / name, out / name)
+                else:
+                    (out / name).unlink(missing_ok=True)
+        except BaseException:
+            for name in reversed(changed):
+                if (rollback / name).is_file():
+                    os.replace(rollback / name, out / name)
+                else:
+                    (out / name).unlink(missing_ok=True)
+            raise
+
+
+def scope_fingerprint(out):
+    scope = out / "scope.json"
+    return hashlib.sha256(scope.read_bytes()).hexdigest() if scope.is_file() else ""
+
+
+def backup_index(out, remove=False):
+    validate_graph(out / "graph.json")
+    name = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f") + "-" + uuid.uuid4().hex[:8]
+    backup = out / (".graphify-backup-" + name)
+    with tempfile.TemporaryDirectory(prefix=".backup-stage-", dir=out) as directory:
+        staged = Path(directory)
+        for artifact in ARTIFACTS:
+            if (out / artifact).is_file():
+                shutil.copy2(out / artifact, staged / artifact)
+        (staged / "scope.hash").write_text(scope_fingerprint(out))
+        if (out / ".scope_changed").is_file():
+            (staged / ".scope_changed").touch()
+        os.replace(staged, backup)
+    if remove:
+        with tempfile.TemporaryDirectory(dir=out) as empty:
+            publish(Path(empty), out)
+    return backup
+
+
+def restore_index(out):
+    backups = sorted((p for p in out.glob(".graphify-backup-*")
+                      if not p.is_symlink() and (p / "graph.json").is_file()),
+                     key=lambda p: p.name, reverse=True)
+    if not backups:
+        raise ValueError("backup unavailable")
+    source = backups[0]
+    with tempfile.TemporaryDirectory(dir=out) as staging:
+        staged = Path(staging)
+        for name in ARTIFACTS:
+            if (source / name).is_file() and not (source / name).is_symlink():
+                shutil.copy2(source / name, staged / name)
+        validate_graph(staged / "graph.json")
+        recorded = source / "scope.hash"
+        if (source / ".scope_changed").is_file() or not recorded.is_file() or (
+            recorded.read_text() != scope_fingerprint(out)
+        ):
+            (staged / ".scope_changed").touch()
+        publish(staged, out, ARTIFACTS + (".scope_changed",))
+
+
+def pathspec(paths):
+    return ["--", *[":(literal)" + path for path in paths]]
+
+
+def working_changes(root, paths):
+    return bool(git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no", *pathspec(paths)))
+
+
+def scope_paths(root, entries):
+    if not entries:
+        raise ValueError("empty scope")
+    directories = [(root / entry).resolve(strict=True) for entry in entries]
+    if not all(directory.is_dir() for directory in directories):
+        raise ValueError("scan roots must be directories")
+    return sorted({str(directory.relative_to(root)) for directory in directories})
+
+
+def read_scope(root, out):
+    file = out / "scope.json"
+    scope = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {"include_roots": ["."]}
+    paths = scope_paths(root, scope["include_roots"])
+    return scope, paths
+
+
+def scan(root, out, paths, scope):
+    from graphify.detect import detect
+    return [detect(root / path, cache_root=out, extra_excludes=scope.get("exclude", []))
+            for path in paths]
+
+
+def extract_documents(root, out, documents):
+    if not documents:
+        return None
+    base = urlsplit(os.environ.get("OPENAI_BASE_URL", ""))
+    key = os.environ.get("OPENAI_API_KEY")
+    model = os.environ.get("OPENAI_MODEL")
+    if base.scheme != "https" or not base.hostname or not key or not model:
+        print("Graphify: Qwen не настроен, документы останутся в очереди.", file=sys.stderr)
+        return None
+    from graphify.llm import extract_corpus_parallel
+    print(f"Graphify: корпоративный Qwen, документов в обработке: {len(documents)}.", flush=True)
+    try:
+        result = extract_corpus_parallel(
+            documents, backend="openai", api_key=key, model=model, root=root, cache_root=out,
+            chunk_size=1, token_budget=None, max_retry_depth=0,
+            max_concurrency=int(os.environ.get("GRAPHIFY_CONCURRENCY", "1")),
+        )
+    except Exception:
+        return None
+    if result.get("uncovered_files") or result.get("_partial_files") or any(
+        item.get("_partial") for group in ("nodes", "edges", "hyperedges") for item in result.get(group, [])
+    ):
+        return None
+    return result
+
+
+def check_knowledge_sources(root, out, scope):
+    warnings = 0
+    for manifest in scope.get("knowledge_layers", {}).get("soo-deep", {}).get("source_manifests", []):
+        file = (root / manifest).resolve()
+        if not file.is_relative_to(out) or not file.is_file():
+            warnings += 1
+            continue
+        for relative, expected in json.loads(file.read_text(encoding="utf-8")).items():
+            source = (root / relative).resolve()
+            if not source.is_relative_to(root) or not source.is_file():
+                warnings += 1
+            elif isinstance(expected, int):
+                with source.open("rb") as lines:
+                    warnings += sum(1 for _ in lines) != expected
+            else:
+                warnings += hashlib.sha256(source.read_bytes()).hexdigest() != expected
+    return warnings
+
+
+def update_index(root, out, operation, scope, paths):
+    from graphify.analyze import god_nodes, surprising_connections, suggest_questions
+    from graphify.build import _is_ast_tier, build_merge
+    from graphify.cluster import cluster, remap_communities_to_previous, score_all
+    from graphify.detect import classify_manifest_files, load_manifest, save_manifest
+    from graphify.export import to_html, to_json
+    from graphify.report import generate
+
+    rebuild = operation == "rebuild"
+    graph_file = out / "graph.json"
+    if not graph_file.is_file() and not rebuild:
+        return {"state": "missing"}
+    graph = validate_graph(graph_file) if graph_file.is_file() else {"nodes": [], "links": []}
+    head = git(root, "rev-parse", "HEAD").decode().strip()
+    if working_changes(root, paths):
+        return {"state": "dirty"}
+    indexed = graph.get("built_at_commit")
+    if operation in ("update-docs", "recluster") and indexed != head:
+        if not indexed or git(root, "diff", "--name-only", "-z", indexed, head, *pathspec(paths)):
+            return {"state": "code-first"}
+    if (out / ".scope_changed").exists() and not rebuild:
+        return {"state": "reindex"}
+    layer_warning = check_knowledge_sources(root, out, scope) if rebuild else 0
+    scans = scan(root, out, paths, scope)
+    tracked = {root / os.fsdecode(f) for f in git(root, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
+    eligible = {Path(f) for item in scans for f in item["files"]["code"]} & tracked
+    docs = {Path(f) for item in scans for f in item["files"]["document"]} & tracked
+    manifest_rows = load_manifest(str(out / "manifest.json"), root=root)
+    dirty, _ = classify_manifest_files({"document": sorted(map(str, docs))}, manifest_rows, kind="semantic")
+    documents = [Path(f) for f in dirty["document"]]
+    changed_paths = set()
+    if operation == "update-code" and indexed != head:
+        changed_paths = {root / os.fsdecode(f) for f in git(
+            root, "diff", "--no-renames", "--name-only", "-z", indexed, head, *pathspec(paths)
+        ).split(b"\0") if f}
+    sources = sorted(eligible if rebuild else eligible & changed_paths)
+    deleted = {str(p.relative_to(root)) for p in changed_paths if not p.exists()}
+    deleted_docs = {
+        f for f in manifest_rows
+        if manifest_rows[f].get("semantic_hash")
+        and any(Path(f).is_relative_to(root / path) for path in paths)
+        and not Path(f).exists()
+    }
+    sem = extract_documents(root, out, documents) if operation == "update-docs" else None
+    pending = bool(documents and sem is None) or bool(deleted_docs and operation != "update-docs")
+    if operation != "update-docs":
+        deleted_docs = set()
+    if pending:
+        (out / "needs_update").touch()
+    if operation == "update-docs" and pending:
+        return {"state": "partial", "documents": len(documents)}
+    if not rebuild and operation != "recluster" and not sources and not deleted and not deleted_docs and sem is None and indexed == head:
+        return {"state": "partial" if pending else "current", "documents": len(documents)}
+    from graphify.extract import extract
+    ast = extract(sources, cache_root=out, root=root, parallel=False) if sources else {"nodes": [], "edges": []}
+    if ast.get("failed_sources"):
+        raise ValueError(f"{len(ast['failed_sources'])} AST sources failed")
+    with tempfile.TemporaryDirectory(prefix=".graphify-ast-", dir=out) as directory:
+        staged = Path(directory)
+        base = staged / "base.json"
+        for key in ("nodes", "links"):
+            graph[key] = [
+                item for item in graph[key]
+                if not _is_ast_tier(item) or (not rebuild and item.get("source_file") not in deleted)
+            ]
+        base.write_text(json.dumps(graph, ensure_ascii=False))
+        G = build_merge([ast] + ([sem] if sem else []), graph_path=base,
+                        prune_sources=list(deleted_docs), root=root, directed=graph.get("directed", True))
+        if sem and G.graph.get("_unverified_semantic_shrink"):
+            print("Graphify: результат Qwen сократил семантический слой, документы оставлены в очереди.", file=sys.stderr)
+            if not sources and not deleted and not deleted_docs:
+                (out / "needs_update").write_text("1\n")
+                return {"state": "partial", "documents": len(documents)}
+            pending = True
+            sem = None
+            G = build_merge([ast], graph_path=base, prune_sources=list(deleted_docs),
+                            root=root, directed=graph.get("directed", True))
+        refreshed = set(documents) if sem else set()
+        replaced = refreshed | set(map(Path, deleted_docs))
+        def retain_semantic(item):
+            return not _is_ast_tier(item) and root / item.get("source_file", "") not in replaced
+        preserved = {
+            n["id"]: n for n in graph["nodes"] if retain_semantic(n) and n["id"] not in G
+        }
+        if not G:
+            raise ValueError("candidate graph is empty")
+        # The merge can drop an orphan whose only AST link was deleted.
+        # Preserve its semantic record while documentation awaits refresh.
+        for node_id, attrs in preserved.items():
+            G.add_node(node_id, **{k: v for k, v in attrs.items() if k != "id"})
+        for edge in graph["links"]:
+            source, target = edge["source"], edge["target"]
+            if (source in preserved or target in preserved) and source in G and target in G and retain_semantic(edge):
+                G.add_edge(source, target, **{k: v for k, v in edge.items() if k not in {"source", "target", "key"}})
+        communities = cluster(G)
+        previous = {n["id"]: n["community"] for n in graph["nodes"] if isinstance(n.get("community"), int)}
+        communities = remap_communities_to_previous(communities, previous)
+        labels = {}
+        for n in graph["nodes"]:
+            if isinstance(n.get("community"), int) and n.get("community_name"):
+                labels.setdefault(n["community"], n["community_name"])
+        labels = {c: labels.get(c, f"Community {c}") for c in communities}
+        gods = god_nodes(G)
+        surprises = surprising_connections(G, communities)
+        report = generate(
+            G, communities, score_all(G, communities), labels, gods, surprises,
+            {"files": {"code": sorted(map(str, eligible))}, "total_files": len(eligible),
+             "total_words": sum(scan["total_words"] for scan in scans)},
+            {"input": (sem or {}).get("input_tokens", 0), "output": (sem or {}).get("output_tokens", 0)}, str(root),
+            suggested_questions=suggest_questions(G, communities, labels), built_at_commit=head,
+        )
+        pending_note = "\n\nAST extraction ran locally."
+        if sem:
+            pending_note += f" Corporate Qwen refreshed {len(refreshed)} documents."
+        if pending:
+            pending_note += " Semantic refresh is pending."
+        if layer_warning:
+            pending_note += f" soo-deep retained; {layer_warning} source manifest differences require review."
+        (staged / "GRAPH_REPORT.md").write_text(report + pending_note + "\n")
+        (staged / ".graphify_labels.json").write_text(json.dumps(labels, ensure_ascii=False))
+        if not to_json(G, communities, str(staged / "graph.json"), community_labels=labels, built_at_commit=head):
+            raise ValueError("graph export declined")
+        if G.number_of_nodes() > 5000:
+            print("Graphify: HTML будет представлен на уровне сообществ.", flush=True)
+        if not to_html(G, communities, str(staged / "graph.html"), community_labels=labels, node_limit=5000):
+            raise ValueError("HTML export declined")
+        if (out / "manifest.json").is_file():
+            shutil.copy2(out / "manifest.json", staged / "manifest.json")
+        manifest = staged / "manifest.json"
+        save_manifest(
+            {"code": list(map(str, sources))}, manifest_path=str(manifest), root=root, kind="ast",
+            ast_empty={str(root / p) for p in ast.get("skipped_sources", [])},
+            clear_ast={str(root / p) for p in deleted} |
+                ({f for f in manifest_rows if Path(f) not in eligible} if rebuild else set()),
+        )
+        if sem:
+            from graphify.cli import _stamped_manifest_files
+            found = _stamped_manifest_files({"document": list(map(str, refreshed))}, sem, root)
+            if set(found["document"]) != set(map(str, refreshed)):
+                raise ValueError("Qwen result did not cover every document")
+            save_manifest(found, manifest_path=str(manifest), root=root, kind="semantic")
+        if deleted_docs:
+            rows = json.loads(manifest.read_text())
+            for path in deleted_docs:
+                rows.pop(str(Path(path).relative_to(root)), None)
+            manifest.write_text(json.dumps(rows, ensure_ascii=False, indent=2))
+        result = validate_graph(staged / "graph.json")
+        ids = {node["id"] for node in result["nodes"]}
+        if any(node["id"] not in ids for node in graph["nodes"] if retain_semantic(node)):
+            raise ValueError("export omitted semantic nodes")
+        if git(root, "rev-parse", "HEAD").decode().strip() != head or working_changes(root, paths):
+            return {"state": "dirty"}
+        if pending:
+            (staged / "needs_update").touch()
+        if rebuild and (out / "graph.json").is_file():
+            backup_index(out)
+        publish(staged, out)
+        if rebuild:
+            (out / ".scope_changed").unlink(missing_ok=True)
+        return {"state": "partial" if pending else "updated", "documents": len(documents) if pending else 0,
+                "nodes": len(G), "links": G.number_of_edges(), "layer_warnings": layer_warning}
+
+
+def run_graph_command(root, args):
+    return subprocess.run([sys.executable, "-m", "graphify", *args], cwd=root,
+                          capture_output=True, text=True, timeout=120)
+
+
+def graph_tools(root, out, operation, data):
+    graph_path = out / "graph.json"
+    if not graph_path.is_file() or graph_path.is_symlink():
+        return {"state": "missing"}
+    if operation == "nodes":
+        graph = validate_graph(graph_path)
+        needle = data["query"].casefold()
+        nodes = []
+        for node in graph["nodes"]:
+            if needle in node.get("label", "").casefold() or needle in node.get("source_file", "").casefold():
+                nodes.append({key: node.get(key) for key in
+                              ("id", "label", "source_file", "source_location", "community_name")})
+                if len(nodes) == 100:
+                    break
+        return {"state": "ok", "nodes": nodes}
+    if operation == "navigate":
+        kind = data["kind"]
+        if kind == "diagnose":
+            args = ["diagnose", "multigraph"]
+        elif kind in ("query", "explain", "affected"):
+            args = [kind, data["first"]]
+        elif kind == "path":
+            args = ["path", data["first"], data["second"]]
+        else:
+            raise ValueError("unknown navigation operation")
+        result = run_graph_command(root, [*args, "--graph", str(graph_path)])
+        return {"state": "ok" if result.returncode in (0, 3, 4) else "failed",
+                "text": (result.stdout or result.stderr)[-50000:]}
+    if operation == "export":
+        kind = data["kind"]
+        if kind not in ("html", "svg", "graphml", "obsidian", "wiki", "callflow-html"):
+            raise ValueError("unknown export")
+        folder = out / "exports"
+        if folder.is_symlink():
+            raise ValueError("symlinked export folder")
+        folder.mkdir(exist_ok=True)
+        target = Path(tempfile.mkdtemp(prefix=kind + "-", dir=folder))
+        env = {**os.environ, "GRAPHIFY_OUT": str(target)}
+        args = ["export", kind, "--graph", str(graph_path)]
+        if kind == "obsidian":
+            args.extend(["--dir", str(target)])
+        if kind == "callflow-html":
+            args.extend(["--output", str(target / "callflow.html")])
+        result = subprocess.run([sys.executable, "-m", "graphify", *args], cwd=target,
+                                env=env, capture_output=True, timeout=120)
+        return {"state": "ok", "path": str(target)} if not result.returncode else {"state": "failed"}
+    dependencies = out / "mcp-deps"
+    env = {"GRAPHIFY_QUERY_LOG_DISABLE": "1"}
+    if dependencies.is_dir() and not dependencies.is_symlink():
+        sys.path.insert(0, str(dependencies))
+        env["PYTHONPATH"] = str(dependencies)
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    import asyncio
+
+    args = ["-m", "graphify.serve", "--graph", str(graph_path)]
+    params = StdioServerParameters(command=sys.executable, args=args, env=env)
+
+    async def probe():
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                tools = await session.list_tools()
+                stats = await session.call_tool("graph_stats", {})
+                if stats.is_error:
+                    raise ValueError("MCP graph stats failed")
+                return [tool.name for tool in tools.tools]
+
+    tools = asyncio.run(asyncio.wait_for(probe(), timeout=30))
+    return {"state": "ok", "tools": tools,
+            "config": {"mcpServers": {"graphify": {"command": sys.executable, "args": args, "env": env}}}}
+
+
+def execute(root, out, operation, data):
+    if operation == "check":
+        return check(root, out)
+    from graphify.watch import _rebuild_lock
+    for name in (*ARTIFACTS, "scope.json", ".rebuild.lock"):
+        if (out / name).is_symlink():
+            raise ValueError("symlinked Graphify artifact")
+    with _rebuild_lock(out) as locked:
+        if not locked:
+            return {"state": "busy"}
+        if operation in ("nodes", "navigate", "export", "mcp"):
+            return graph_tools(root, out, operation, data)
+        if operation == "remove":
+            if not (out / "graph.json").is_file():
+                return {"state": "missing"}
+            backup_index(out, remove=True)
+            return {"state": "removed"}
+        if operation == "restore":
+            if (out / "graph.json").exists():
+                raise ValueError("remove active index before restoring")
+            restore_index(out)
+            return {"state": "restored"}
+        if operation == "save-scope":
+            scope_file = out / "scope.json"
+            scope = json.loads(scope_file.read_text(encoding="utf-8")) if scope_file.is_file() else {}
+            paths = scope_paths(root, data["include_roots"])
+        else:
+            scope, paths = read_scope(root, out)
+        if operation in ("scope", "save-scope"):
+            if operation == "save-scope":
+                scope.update(include_roots=[str(root / path) for path in paths], exclude=data["exclude"])
+                with tempfile.TemporaryDirectory(dir=out) as temp:
+                    candidate = Path(temp) / "scope.json"
+                    candidate.write_text(json.dumps(scope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    (out / ".scope_changed").touch()
+                    os.replace(candidate, out / "scope.json")
+            scans = scan(root, out, paths, scope)
+            files = {f for item in scans for names in item["files"].values() for f in names}
+            return {"state": "ok", "include_roots": paths, "exclude": scope.get("exclude", []),
+                    "count": len(files), "preview": sorted(str(Path(f).relative_to(root)) for f in files)[:200]}
+        if operation == "test-provider":
+            with tempfile.TemporaryDirectory() as directory:
+                fixture = Path(directory)
+                doc = fixture / "fixture.md"
+                doc.write_text("# Example\nA gardener waters a rose every morning.\n")
+                return {"state": "ok" if extract_documents(fixture, fixture, [doc]) else "failed"}
+        return update_index(root, out, operation, scope, paths)
+
+
+def cancel(*_):
+    raise Cancelled()
+
+
+def log_operation(out, operation, result):
+    if not out.is_dir() or operation not in {
+        "save-scope", "update-code", "update-docs", "test-provider",
+        "rebuild", "remove", "restore", "recluster",
+    }:
+        return
+    try:
+        fd = os.open(out / "ide-update.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            fields = {"time": datetime.now(timezone.utc).isoformat(), "operation": operation}
+            fields.update({key: result[key] for key in ("state", "error", "documents", "layer_warnings")
+                           if key in result})
+            handle.write(json.dumps(fields) + "\n")
+    except OSError:
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("operation", choices=(*OPERATIONS, "capabilities"))
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, cancel)
+    out = None
+    try:
+        if args.operation == "capabilities":
+            result = {"state": "ok", "operations": OPERATIONS, "engine": version("graphifyy")}
+        else:
+            root = args.root.resolve(strict=True)
+            destination = args.out.resolve()
+            destination.relative_to(root)
+            if destination == root:
+                raise ValueError("index must use a dedicated directory")
+            out = destination
+            os.environ["GRAPHIFY_OUT"] = str(out)
+            data = json.load(sys.stdin) if args.operation in ("save-scope", "nodes", "navigate", "export") else None
+            if args.operation != "check" and version("graphifyy") != "0.9.96":
+                raise ValueError("unsupported Graphify version")
+            with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+                result = execute(root, out, args.operation, data)
+    except (Cancelled, KeyboardInterrupt):
+        result = {"state": "cancelled"}
+    except Exception as error:
+        result = {"state": "failed", "error": type(error).__name__}
+    if out is not None:
+        log_operation(out, args.operation, result)
+    print(json.dumps({**result, "protocol": 1}, ensure_ascii=True), flush=True)
+    return int(result["state"] == "failed")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

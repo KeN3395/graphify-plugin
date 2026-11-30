@@ -29,5 +29,5 @@ intellijPlatform {
 }
 
 tasks.processResources {
-    from("engine/status.py") { into("engine") }
+    from("engine") { include("status.py", "runner.py"); into("engine") }
 }
