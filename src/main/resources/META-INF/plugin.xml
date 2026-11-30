@@ -4,6 +4,7 @@
     <vendor>Graphify Plugin</vendor>
     <description>Inspect your project's local Graphify index and reports.</description>
     <depends>com.intellij.modules.platform</depends>
+    <depends optional="true" config-file="graphify-git.xml">Git4Idea</depends>
     <extensions defaultExtensionNs="com.intellij">
         <toolWindow id="Graphify" anchor="right" factoryClass="graphify.GraphifyWindow"/>
         <postStartupActivity implementation="graphify.GraphifyStartup"/>

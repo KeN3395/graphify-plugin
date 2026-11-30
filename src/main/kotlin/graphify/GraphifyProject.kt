@@ -16,6 +16,10 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.openapi.vfs.newvfs.BulkFileListener
+import com.intellij.openapi.vfs.newvfs.events.VFileEvent
+import kotlinx.coroutines.channels.Channel
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.openapi.wm.ToolWindowManager
@@ -46,6 +50,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     private val mutableState = MutableStateFlow(GraphifySnapshot("Проверяю индекс…"))
     val state = mutableState.asStateFlow()
     private val refreshLock = Mutex()
+    private val refreshRequests = Channel<Unit>(Channel.CONFLATED)
     private var credentialJob: Job? = null
     private var notification: Notification? = null
     private var lastKey: String? = null
@@ -115,16 +120,33 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     }
 
     fun start() {
+        project.messageBus.connect().subscribe(VirtualFileManager.VFS_CHANGES, object : BulkFileListener {
+            override fun after(events: List<VFileEvent>) {
+                val root = project.basePath?.let(Path::of) ?: return
+                val out = project.service<GraphifySettings>().indexPath(root)
+                if (events.any { event ->
+                        val path = runCatching { Path.of(event.path) }.getOrNull()
+                        path != null && path.startsWith(root) && (out == null || !path.startsWith(out))
+                    }) refreshNow()
+            }
+        })
+        scope.launch {
+            for (request in refreshRequests) {
+                delay(450)
+                refreshRequests.tryReceive()
+                refresh()
+            }
+        }
         scope.launch {
             while (true) {
-                refresh()
-                delay(15_000)
+                refreshNow()
+                delay(60_000)
             }
         }
     }
 
     fun refreshNow() {
-        scope.launch { refresh() }
+        refreshRequests.trySend(Unit)
     }
 
     private suspend fun refresh() = refreshLock.withLock {
