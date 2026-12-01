@@ -88,6 +88,27 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         }
     }
 
+    fun checkProvider(config: GraphifySettings.Values, token: String?, operation: String,
+                      completed: (JsonObject) -> Unit) {
+        val root = project.basePath?.let(Path::of)
+        val out = root?.let { project.service<GraphifySettings>().indexPath(it) }
+        if (!project.isTrusted() || root == null || out == null) {
+            completed(JsonObject().apply { addProperty("error", "Недоступно для этого проекта") })
+            return
+        }
+        scope.launch(Dispatchers.EDT) {
+            val result = try {
+                credentialJob?.join()
+                GraphifyRunner.execute(project, root, out, config, operation, null, token)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                JsonObject().apply { addProperty("error", "Проверьте путь к Python") }
+            }
+            completed(result)
+        }
+    }
+
     fun cancelOperation() { operationJob?.cancel() }
 
     fun run(operation: String, data: JsonObject? = null, showResult: Boolean = true,

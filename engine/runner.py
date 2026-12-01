@@ -21,7 +21,7 @@ from status import check, git, git_pathspec, visible_changes, working_changes
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "graph.json")
 OPERATIONS = ("check", "scope", "save-scope", "update-code", "update-docs",
-              "test-provider", "backups", "prune-backups", "initialize", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
+              "test-provider", "provider-models", "backups", "prune-backups", "initialize", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
 
 
 class Cancelled(BaseException):
@@ -514,12 +514,9 @@ def execute(root, out, operation, data, keep=5):
         if operation in ("scope", "nodes", "navigate", "export", "mcp", "remove", "restore",
                          "update-code", "update-docs", "recluster"):
             return {"state": "missing"}
-    if operation == "test-provider":
-        with tempfile.TemporaryDirectory() as directory:
-            fixture = Path(directory)
-            doc = fixture / "fixture.md"
-            doc.write_text("# Example\nA gardener waters a rose every morning.\n")
-            return {"state": "ok" if extract_documents(fixture, fixture, [doc]) else "failed"}
+    if operation in ("test-provider", "provider-models"):
+        from provider import provider_operation
+        return provider_operation(operation)
     if operation in ("initialize", "rebuild"):
         try:
             repo = git(root, "rev-parse", "--show-toplevel").decode().strip()
@@ -643,7 +640,7 @@ def main():
             out = destination
             os.environ["GRAPHIFY_OUT"] = str(out)
             data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "nodes", "navigate", "export", "restore") and not sys.stdin.isatty() else None
-            if args.operation != "check" and version("graphifyy") != "0.9.96":
+            if args.operation not in ("check", "test-provider", "provider-models") and version("graphifyy") != "0.9.96":
                 raise ValueError("unsupported Graphify version")
             with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
                 result = execute(root, out, args.operation, data, args.keep_backups)

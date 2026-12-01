@@ -97,6 +97,38 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
         val settings = project.service<GraphifySettings>()
         val graphify = project.service<GraphifyProject>()
         var token: javax.swing.JPasswordField? = null
+        val urlField = com.intellij.ui.components.JBTextField(28)
+        val modelField = com.intellij.openapi.ui.ComboBox<String>().apply { isEditable = true }
+        val feedback = com.intellij.ui.components.JBLabel()
+        var checking = false
+        fun selectedModel() = modelField.editor.item?.toString()?.trim().orEmpty()
+        fun checkProvider(loadModels: Boolean) {
+            if (checking) return
+            val url = urlField.text.trim()
+            val key = token?.password?.let { value ->
+                (if (value.isNotEmpty()) String(value) else null).also { value.fill('\u0000') }
+            }
+            checking = true
+            feedback.text = if (loadModels) "Загружаю модели…" else "Проверяю модель…"
+            val config = settings.state.copy(providerUrl = url, providerModel = selectedModel())
+            graphify.checkProvider(config, key, if (loadModels) "provider-models" else "test-provider") { result ->
+                checking = false
+                if (url != urlField.text.trim()) {
+                    feedback.text = "URL изменился. Загрузите модели для нового адреса."
+                } else if (result["state"]?.asString != "ok") {
+                    feedback.text = providerError(result)
+                } else if (loadModels) {
+                    val models = result["models"].asJsonArray.map { it.asString }
+                    val previous = selectedModel()
+                    modelField.model = javax.swing.DefaultComboBoxModel(models.toTypedArray())
+                    modelField.selectedItem = previous.takeIf { it in models }
+                    modelField.editor.item = previous.takeIf { it in models }.orEmpty()
+                    feedback.text = "Доступно моделей: ${models.size}. Выберите модель."
+                } else {
+                    feedback.text = "Модель ответила на тестовый запрос."
+                }
+            }
+        }
         return panel {
             group("Индекс проекта") {
                 row("Каталог индекса:") {
@@ -147,7 +179,7 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
             }
             group("Семантическая индексация") {
                 row("URL API:") {
-                    textField().bindText(settings::providerUrl)
+                    cell(urlField).bindText(settings::providerUrl)
                         .comment("OpenAI-совместимый HTTPS URL. Пустое поле оставляет режим «Только код».")
                         .validationOnApply {
                             val text = it.text.trim()
@@ -157,7 +189,10 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                             else error("Укажите HTTPS URL API без учётных данных или параметров.")
                         }
                 }
-                row("Модель:") { textField().bindText(settings::providerModel) }
+                row("Модель:") {
+                    cell(modelField)
+                    button("Загрузить модели") { checkProvider(loadModels = true) }
+                }
                 row("Тайм-аут запроса, с:") {
                     textField().bindText(settings::providerTimeout).validationOnApply {
                         if (it.text.trim().toIntOrNull() in 1..600) null else error("От 1 до 600 секунд.")
@@ -174,14 +209,22 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                 }
                 row {
                     button("Удалить сохранённый ключ") { graphify.storeToken(null) }
-                    button("Проверить сохранённый профиль") { graphify.run("test-provider") }
+                    button("Проверить модель") { checkProvider(loadModels = false) }
                 }
+                row { cell(feedback) }
             }
+            onIsModified { selectedModel() != settings.providerModel }
             onIsModified { token?.password?.let { value ->
                 value.isNotEmpty().also { value.fill('\u0000') }
             } ?: false }
-            onReset { token?.text = "" }
+            onReset {
+                token?.text = ""
+                modelField.model = javax.swing.DefaultComboBoxModel()
+                modelField.editor.item = settings.providerModel
+                feedback.text = ""
+            }
             onApply {
+                settings.providerModel = selectedModel()
                 token?.password?.let {
                     if (it.isNotEmpty()) graphify.storeToken(String(it))
                     it.fill('\u0000')

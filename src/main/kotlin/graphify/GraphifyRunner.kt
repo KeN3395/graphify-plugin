@@ -22,12 +22,13 @@ internal object GraphifyRunner {
         settings: GraphifySettings.Values,
         operation: String,
         data: JsonObject?,
+        draftToken: String? = null,
     ): JsonObject = runInterruptible(Dispatchers.IO) {
         val python = Path.of(settings.pythonPath)
         require(python.isAbsolute && Files.isExecutable(python))
         val temp = Files.createTempDirectory("graphify-runner-")
         try {
-            for (name in listOf("runner.py", "status.py")) {
+            for (name in listOf("runner.py", "status.py", "provider.py")) {
                 javaClass.getResourceAsStream("/engine/$name")!!.use { Files.copy(it, temp.resolve(name)) }
             }
             val output = temp.resolve("result.json")
@@ -42,13 +43,13 @@ internal object GraphifyRunner {
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
             val environment = builder.environment()
             environment.keys.removeIf { it.startsWith("OPENAI_") || it.startsWith("GRAPHIFY_") || it == "PYTHONPATH" }
-            if (operation in setOf("update-docs", "test-provider") && settings.providerUrl.isNotBlank()) {
+            if (operation in setOf("update-docs", "test-provider", "provider-models") && settings.providerUrl.isNotBlank()) {
                 environment["OPENAI_BASE_URL"] = settings.providerUrl
                 environment["OPENAI_MODEL"] = settings.providerModel
                 environment["GRAPHIFY_API_TIMEOUT"] = settings.providerTimeout
                 environment["GRAPHIFY_CONCURRENCY"] = settings.providerConcurrency
                 environment["GRAPHIFY_MAX_RETRIES"] = "0"
-                PasswordSafe.instance.getPassword(providerCredentials(project, settings.providerUrl))?.let {
+                (draftToken ?: PasswordSafe.instance.getPassword(providerCredentials(project, settings.providerUrl)))?.let {
                     environment["OPENAI_API_KEY"] = it
                 }
             }
