@@ -51,7 +51,7 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
         val directory = fields.directory.text.trim()
         val sync = fields.writeAutomatically.isSelected
         val request = fields.setupRequest()
-        graphify.setupProject(directory, request) { result ->
+        fun onResult(result: com.google.gson.JsonObject) {
             val state = result["state"]?.asString
             if (state == "ok") {
                 settings.indexDirectory = directory
@@ -85,9 +85,17 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
                     else -> result["detail"]?.takeUnless { it.isJsonNull }?.asString
                         ?: "Проверьте каталог индекса, область сканирования и окружение Graphify."
                 }
-                Messages.showErrorDialog(project, reason, "Graphify")
+                if (offerAstExclusions(project, result)) {
+                    val exclusions = request.getAsJsonArray("exclude_files") ?: com.google.gson.JsonArray()
+                    exclusions.addAll(result.getAsJsonArray("failed_files"))
+                    request.add("exclude_files", exclusions)
+                    graphify.setupProject(directory, request, ::onResult)
+                } else if (result["error"]?.asString != "ast-failed-sources") {
+                    Messages.showErrorDialog(project, reason, "Graphify")
+                }
             }
         }
+        graphify.setupProject(directory, request, ::onResult)
     }
 }
 
@@ -101,4 +109,16 @@ internal fun astFailureMessage(result: com.google.gson.JsonObject): String {
         if (count > files.size) appendLine("В списке показаны первые ${files.size} файлов.")
         append("Проверьте эти файлы или добавьте их в исключения области индексации.")
     }
+}
+
+
+internal fun offerAstExclusions(project: Project, result: com.google.gson.JsonObject): Boolean {
+    if (result["error"]?.asString != "ast-failed-sources") return false
+    val files = result.getAsJsonArray("failed_files") ?: return false
+    if (files.isEmpty) {
+        Messages.showErrorDialog(project, astFailureMessage(result), "Graphify")
+        return false
+    }
+    return Messages.showYesNoDialog(project, astFailureMessage(result), "Graphify",
+        "Исключить указанные файлы и повторить", "Закрыть", Messages.getErrorIcon()) == Messages.YES
 }

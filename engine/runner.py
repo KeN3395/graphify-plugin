@@ -16,7 +16,7 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
-from status import check, git, repository_for_scope, scoped_diff, visible_changes, working_changes
+from status import check, git, repository_for_scope, scoped_diff, scope_exclusions, visible_changes, working_changes
 
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "documents-queue.json", "graph.json")
@@ -184,8 +184,15 @@ def read_scope(root, out, *, require_existing=True):
 
 def scan(root, out, paths, scope):
     from graphify.detect import detect
-    return [detect(root / path, cache_root=out, extra_excludes=scope.get("exclude", []))
-            for path in paths if (root / path).is_dir()]
+    patterns, exact = scope_exclusions(scope)
+    scans = [detect(root / path, cache_root=out, extra_excludes=patterns)
+             for path in paths if (root / path).is_dir()]
+    if exact:
+        excluded = {root / path for path in exact}
+        for result in scans:
+            for category, files in result["files"].items():
+                result["files"][category] = [file for file in files if Path(file) not in excluded]
+    return scans
 
 
 def write_document_state(out, name, state):
@@ -332,7 +339,7 @@ def check_knowledge_sources(root, out, scope):
 def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progress=lambda stage: None):
     from graphify.analyze import god_nodes, surprising_connections, suggest_questions
     from graphify.build import _is_ast_tier, build_merge
-    from graphify.cluster import cluster, remap_communities_to_previous, score_all
+    from graphify.cluster import cluster, label_communities_by_hub, remap_communities_to_previous, score_all
     from graphify.detect import save_manifest
     from graphify.export import to_html, to_json
     from graphify.report import generate
@@ -437,9 +444,10 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         communities = remap_communities_to_previous(communities, previous)
         labels = {}
         for n in graph["nodes"]:
-            if isinstance(n.get("community"), int) and n.get("community_name"):
-                labels.setdefault(n["community"], n["community_name"])
-        labels = {c: labels.get(c, f"Community {c}") for c in communities}
+            name = n.get("community_name")
+            if isinstance(n.get("community"), int) and name and not re.fullmatch(r"Community \d+", name):
+                labels.setdefault(n["community"], name)
+        labels = {cid: labels.get(cid, name) for cid, name in label_communities_by_hub(G, communities).items()}
         gods = god_nodes(G)
         surprises = surprising_connections(G, communities)
         report = generate(
@@ -628,6 +636,13 @@ def index_settings(root, out, data):
     if not isinstance(patterns, list) or not all(isinstance(pattern, str) and "\n" not in pattern and "\r" not in pattern
                                                   for pattern in patterns):
         raise ValueError("invalid exclusion list")
+    failed_files = data.get("exclude_files", [])
+    if not isinstance(failed_files, list) or not all(
+        isinstance(file, str) and not Path(file).is_absolute() and ".." not in Path(file).parts
+        and "\r" not in file and "\n" not in file for file in failed_files
+    ):
+        raise ValueError("invalid file exclusions")
+    patterns = list(dict.fromkeys([*patterns, *(f"@file:{file}" for file in failed_files)]))
     if any("\n" in path or "\r" in path for path in paths):
         raise ValueError("invalid index path")
     block = render_pointer(root, out)

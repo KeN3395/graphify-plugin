@@ -249,6 +249,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             }
             operationText.value = if (result["state"]?.asString == "ok") "Настройка завершена."
             else "Настройка Graphify требует внимания."
+            operationJob = null
             completed(result)
         }
         operationJob = job
@@ -379,7 +380,19 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     operationJob = null
                     resultAction(result)
                 }
-                else if (showResult && !updatingDocuments) Messages.showInfoMessage(project, message, "Graphify")
+                else if (showResult && result["error"]?.asString == "ast-failed-sources") {
+                    if (offerAstExclusions(project, result)) {
+                        operationJob = null
+                        val exclusions = JsonObject().apply {
+                            addProperty("save", true)
+                            add("exclude_files", result.getAsJsonArray("failed_files"))
+                        }
+                        configureIndex(settings.indexDirectory, exclusions) { saved ->
+                            if (saved["state"]?.asString == "ok") run("rebuild")
+                            else Messages.showErrorDialog(project, "Не удалось сохранить исключения.", "Graphify")
+                        }
+                    }
+                } else if (showResult && !updatingDocuments) Messages.showInfoMessage(project, message, "Graphify")
             } catch (error: CancellationException) {
                 operationText.value = "Операция отменена."
                 throw error

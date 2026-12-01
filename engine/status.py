@@ -14,8 +14,16 @@ def git(root, *args):
     ).stdout
 
 
+def scope_exclusions(scope):
+    patterns = scope.get("exclude", [])
+    return ([p for p in patterns if not p.startswith("@file:")],
+            {Path(p.removeprefix("@file:")) for p in patterns if p.startswith("@file:")})
+
+
 def visible_changes(root, paths, scope, raw):
-    names = [root / os.fsdecode(path) for path in raw.split(b"\0") if path and path != b"AGENTS.md"]
+    patterns, exact = scope_exclusions(scope)
+    names = [root / path for name in raw.split(b"\0") if name and name != b"AGENTS.md"
+             if (path := Path(os.fsdecode(name))) not in exact]
     if not names:
         return False
     try:
@@ -26,7 +34,7 @@ def visible_changes(root, paths, scope, raw):
         scan_root = root / entry
         relevant = [path for path in names if path.is_relative_to(scan_root)]
         if relevant:
-            ignored = ignored_predicate(scan_root, extra_excludes=scope.get("exclude", []))
+            ignored = ignored_predicate(scan_root, extra_excludes=patterns)
             if any(not ignored(path) for path in relevant):
                 return True
     return False

@@ -206,6 +206,21 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual(result["failed_files"], ["src/main.php"])
         self.assertFalse((self.out / "graph.json").exists())
 
+        other = self.root / "src" / "keep.php"
+        other.write_text("<?php function other_fixture() {}\n")
+        self.git("add", "src")
+        self.git("commit", "-qm", "add another source")
+        with patch("skill_release.release_operation", return_value={"state": "failed", "error": "github-network"}):
+            retry = self.run_operation("setup-project", {
+                "include_roots": ["src"], "exclude_files": result["failed_files"],
+            })
+        self.assertEqual(retry["state"], "ok")
+        self.assertIn("@file:src/main.php", json.loads((self.out / "scope.json").read_text())["exclude"])
+        nodes = runner.validate_graph(self.out / "graph.json")["nodes"]
+        self.assertTrue(any(node.get("source_file") == "src/keep.php" for node in nodes))
+        self.assertFalse(any(node.get("source_file") == "src/main.php" for node in nodes))
+        self.assertTrue(all(not node["community_name"].startswith("Community ") for node in nodes))
+
     def test_initialize_only_on_request_and_ignore_the_index(self):
         destination = self.root / ".agents" / "custom-index"
         self.assertEqual(runner.execute(self.root, destination, "check", None)["state"], "missing")
