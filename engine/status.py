@@ -32,14 +32,33 @@ def visible_changes(root, paths, scope, raw):
     return False
 
 
-def git_pathspec(paths):
-    return ["--", *[":(literal)" + path for path in paths]]
+def repository_for_scope(root, paths):
+    def top(directory):
+        try:
+            result = Path(os.fsdecode(git(directory, "rev-parse", "--show-toplevel")).rstrip("\r\n")).resolve()
+            return result if result.is_relative_to(root) else None
+        except subprocess.CalledProcessError:
+            return None
+
+    if top(root) == root:
+        return root
+    repositories = {top(root / path) for path in paths}
+    return next(iter(repositories)) if len(repositories) == 1 and None not in repositories else None
 
 
-def working_changes(root, paths, scope):
-    return any(visible_changes(root, paths, scope, git(
-        root, "diff", "--no-renames", "--name-only", "-z", *extra, *git_pathspec(paths)
-    )) for extra in ((), ("--cached",)))
+def scoped_diff(root, repo, paths, *revisions):
+    pathspec = [":(literal)" + (root / path).relative_to(repo).as_posix() for path in paths]
+    raw = git(repo, "diff", "--no-renames", "--name-only", "-z", *revisions, "--", *pathspec)
+    if repo == root:
+        return raw
+    prefix = os.fsencode(repo.relative_to(root).as_posix()) + b"/"
+    return b"\0".join(prefix + name for name in raw.split(b"\0") if name)
+
+
+def working_changes(root, paths, scope, repo=None):
+    repo = repo or repository_for_scope(root, paths)
+    return any(visible_changes(root, paths, scope, scoped_diff(root, repo, paths, *extra))
+               for extra in ((), ("--cached",)))
 
 
 def check(root, out):
@@ -68,20 +87,21 @@ def check(root, out):
     if not isinstance(graph["nodes"], list) or not isinstance(graph["links"], list):
         raise ValueError("invalid graph")
     indexed = graph["built_at_commit"]
-    head = git(root, "rev-parse", "--verify", "HEAD").decode().strip()
+    repo = repository_for_scope(root, paths)
+    if repo is None:
+        return {**state, "state": "git-required"}
+    head = git(repo, "rev-parse", "--verify", "HEAD").decode().strip()
     if not isinstance(indexed, str) or len(indexed) not in (40, 64) or any(
         digit not in "0123456789abcdef" for digit in indexed
     ):
         raise ValueError("invalid index commit")
-    dirty = working_changes(root, paths, scope)
+    dirty = working_changes(root, paths, scope, repo)
     try:
-        git(root, "cat-file", "-e", indexed + "^{commit}")
+        git(repo, "cat-file", "-e", indexed + "^{commit}")
     except subprocess.CalledProcessError:
         return {**state, "state": "reindex", "reason": "missing-commit", "indexed_commit": indexed, "head": head,
                 "nodes": len(graph["nodes"]), "links": len(graph["links"])}
-    changed = indexed != head and visible_changes(root, paths, scope, git(
-        root, "diff", "--no-renames", "--name-only", "-z", indexed, head, *git_pathspec(paths)
-    ))
+    changed = indexed != head and visible_changes(root, paths, scope, scoped_diff(root, repo, paths, indexed, head))
     pending = (out / "needs_update").is_file()
     scope_changed = (out / ".scope_changed").exists()
     if scope_changed and not dirty:

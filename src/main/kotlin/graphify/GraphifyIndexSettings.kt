@@ -80,7 +80,10 @@ internal class GraphifyIndexFields(
         }
     }
 
-    fun setupRequest() = request(save = true, write = writeAutomatically.isSelected)
+    fun setupRequest() = request(save = true, write = writeAutomatically.isSelected).apply {
+        add("include_roots", lines(roots.text))
+        add("exclude", lines(exclusions.text))
+    }
 
     private fun copyRules() {
         graphify.configureIndex(directory.text.trim(), request(save = false, write = false).apply { addProperty("prepare_rules", true) }) { result ->

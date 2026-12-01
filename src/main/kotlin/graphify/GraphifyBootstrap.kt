@@ -88,12 +88,19 @@ internal object GraphifyBootstrap {
         }
     }
 
-    suspend fun gitIssue(projectRoot: Path): String? = runInterruptible(Dispatchers.IO) {
+    suspend fun gitIssue(projectRoot: Path, scanRoots: List<String>): String? = runInterruptible(Dispatchers.IO) {
         if (!run(listOf("git", "--version"), projectRoot, 10))
             return@runInterruptible "Git недоступен. Установите Git, перезапустите PhpStorm и снова откройте мастер."
-        if (!Files.exists(projectRoot.resolve(".git")) ||
-            !run(listOf("git", "rev-parse", "--verify", "HEAD"), projectRoot, 10))
-            return@runInterruptible "Откройте корень Git-репозитория и создайте первый коммит, затем снова запустите мастер."
+        val root = projectRoot.toRealPath()
+        val repo = root.takeIf { Files.exists(it.resolve(".git")) } ?: scanRoots.map { entry ->
+            val path = runCatching { root.resolve(entry).toRealPath() }.getOrNull()
+            generateSequence(path) { it.parent }.takeWhile { it.startsWith(root) }
+                .firstOrNull { Files.isDirectory(it) && Files.exists(it.resolve(".git")) }
+        }.distinct().singleOrNull()
+        if (repo == null)
+            return@runInterruptible "В корне проекта Git не найден. Выберите в области индексации папки одного вложенного Git-репозитория."
+        if (!run(listOf("git", "rev-parse", "--verify", "HEAD"), repo, 10))
+            return@runInterruptible "Для репозитория ${repo.fileName} нужен первый коммит."
         null
     }
 

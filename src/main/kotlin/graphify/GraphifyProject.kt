@@ -131,7 +131,17 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         val settings = project.service<GraphifySettings>()
         scope.launch(Dispatchers.EDT) {
             val status = GraphifyRuntime.inspect(settings.pythonPath)
-            val gitStatus = project.basePath?.let { GraphifyBootstrap.gitIssue(Path.of(it)) }
+            val gitStatus = project.basePath?.let {
+                val root = Path.of(it)
+                val entries = withContext(Dispatchers.IO) {
+                    val scopeFile = settings.indexPath(root)?.resolve("scope.json")
+                    runCatching {
+                        if (scopeFile == null) null else JsonParser.parseString(Files.readString(scopeFile))
+                            .asJsonObject.getAsJsonArray("include_roots").map { entry -> entry.asString }
+                    }.getOrNull() ?: listOf(".")
+                }
+                GraphifyBootstrap.gitIssue(root, entries)
+            }
             completed(listOf(status, gitStatus ?: "Git: доступен, первый коммит найден.").joinToString("\n\n"))
         }
     }
@@ -201,7 +211,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             }
             val result = try {
                 operationText.value = "Проверка Git и первого коммита…"
-                val gitIssue = GraphifyBootstrap.gitIssue(root)
+                val entries = request.getAsJsonArray("include_roots")?.map { it.asString } ?: listOf(".")
+                val gitIssue = GraphifyBootstrap.gitIssue(root, entries)
                 check(gitIssue == null) { gitIssue.orEmpty() }
                 operationText.value = "Поиск совместимого Python и Graphify…"
                 settings.pythonPath = GraphifyRuntime.prepare(settings.pythonPath,
@@ -344,7 +355,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "busy" -> "Индекс занят другой операцией Graphify."
                     "dirty" -> "Сохраните изменения в Git или дождитесь окончания операции Git."
                     "missing" -> "Индекс отсутствует. Выполните полный реиндекс."
-                    "git-required" -> "Для создания индекса нужен Git-репозиторий с первым коммитом в корне проекта."
+                    "git-required" -> "Выберите папки одного Git-репозитория с первым коммитом."
                     "current" -> "Индекс актуален."
                     "reindex" -> "Изменилась область индексации. Выполните полный реиндекс."
                     "code-first" -> "Сначала обновите индекс кода."
@@ -513,6 +524,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                         else -> "Нужен полный реиндекс."
                     }
                     "missing" -> "Индекс Graphify отсутствует."
+                    "git-required" -> "Выберите папки одного Git-репозитория с первым коммитом."
                     else -> when (result["error"]?.asString) {
                         "ValueError", "JSONDecodeError", "TypeError", "KeyError" -> "Проверьте конфигурацию области и формат графа."
                         "CalledProcessError" -> "Git не смог проверить состояние индекса."

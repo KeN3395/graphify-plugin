@@ -16,7 +16,7 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
-from status import check, git, git_pathspec, visible_changes, working_changes
+from status import check, git, repository_for_scope, scoped_diff, visible_changes, working_changes
 
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "documents-queue.json", "graph.json")
@@ -342,28 +342,27 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
     if not graph_file.is_file() and not rebuild:
         return {"state": "missing"}
     graph = validate_graph(graph_file) if graph_file.is_file() else {"nodes": [], "links": []}
-    head = git(root, "rev-parse", "HEAD").decode().strip()
-    if working_changes(root, paths, scope):
+    repo = repository_for_scope(root, paths)
+    if repo is None:
+        return {"state": "git-required"}
+    head = git(repo, "rev-parse", "HEAD").decode().strip()
+    if working_changes(root, paths, scope, repo):
         return {"state": "dirty"}
     indexed = graph.get("built_at_commit")
     if operation in ("update-docs", "recluster") and indexed != head:
-        if not indexed or visible_changes(root, paths, scope, git(
-            root, "diff", "--no-renames", "--name-only", "-z", indexed, head, *git_pathspec(paths)
-        )):
+        if not indexed or visible_changes(root, paths, scope, scoped_diff(root, repo, paths, indexed, head)):
             return {"state": "code-first"}
     if (out / ".scope_changed").exists() and not rebuild:
         return {"state": "reindex"}
     layer_warning = check_knowledge_sources(root, out, scope) if rebuild else 0
     scans = scan(root, out, paths, scope)
-    tracked = {root / os.fsdecode(f) for f in git(root, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
+    tracked = {repo / os.fsdecode(f) for f in git(repo, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
     eligible = {Path(f) for item in scans for f in item["files"]["code"]} & tracked
     documents, manifest_rows = pending_documents(scans, tracked, root, out)
     queue = document_queue(root, documents, manifest_rows)
     changed_paths = set()
     if operation == "update-code" and indexed != head:
-        changed_paths = {root / os.fsdecode(f) for f in git(
-            root, "diff", "--no-renames", "--name-only", "-z", indexed, head, *git_pathspec(paths)
-        ).split(b"\0") if f}
+        changed_paths = {root / os.fsdecode(f) for f in scoped_diff(root, repo, paths, indexed, head).split(b"\0") if f}
     sources = sorted(eligible if rebuild else eligible & changed_paths)
     deleted = {str(p.relative_to(root)) for p in changed_paths if not p.exists()}
     deleted_docs = {
@@ -487,7 +486,7 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         ids = {node["id"] for node in result["nodes"]}
         if any(node["id"] not in ids for node in graph["nodes"] if retain_semantic(node)):
             raise ValueError("export omitted semantic nodes")
-        if git(root, "rev-parse", "HEAD").decode().strip() != head or working_changes(root, paths, scope):
+        if git(repo, "rev-parse", "HEAD").decode().strip() != head or working_changes(root, paths, scope, repo):
             return {"state": "dirty"}
         if pending:
             (staged / "needs_update").touch()
@@ -716,10 +715,11 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
         return provider_operation(operation)
     if operation in ("initialize", "rebuild"):
         try:
-            repo = git(root, "rev-parse", "--show-toplevel").decode().strip()
-            if Path(repo).resolve() != root:
+            _, paths = read_scope(root, out)
+            repo = repository_for_scope(root, paths)
+            if repo is None:
                 return {"state": "git-required"}
-            git(root, "rev-parse", "--verify", "HEAD")
+            git(repo, "rev-parse", "--verify", "HEAD")
         except subprocess.CalledProcessError:
             return {"state": "git-required"}
     from graphify.watch import _rebuild_lock
@@ -780,8 +780,11 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
         if operation == "document-queue":
             if not (out / "graph.json").is_file():
                 return {"state": "missing"}
-            head = git(root, "rev-parse", "HEAD").decode().strip()
-            tracked = {root / os.fsdecode(f) for f in git(root, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
+            repo = repository_for_scope(root, paths)
+            if repo is None:
+                return {"state": "git-required"}
+            head = git(repo, "rev-parse", "HEAD").decode().strip()
+            tracked = {repo / os.fsdecode(f) for f in git(repo, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
             documents, manifest = pending_documents(scan(root, out, paths, scope), tracked, root, out)
             write_document_state(out, "documents-queue.json", document_queue(root, documents, manifest))
             return {"state": "ok", "documents": len(documents)}

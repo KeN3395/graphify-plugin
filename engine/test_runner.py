@@ -173,6 +173,31 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual(json.loads((self.out / "documents-queue.json").read_text())["count"], 0)
         self.assertIn("Guide concept", {node["label"] for node in runner.validate_graph(self.out / "graph.json")["nodes"]})
 
+    def test_index_and_refresh_from_repository_inside_workspace(self):
+        nested = self.root
+        workspace = nested
+        self.root = workspace / "backend"
+        self.root.mkdir()
+        (workspace / ".git").rename(self.root / ".git")
+        (workspace / "src").rename(self.root / "src")
+        self.source = self.root / "src/main.php"
+        destination = workspace / ".agents/graphify"
+        with patch("skill_release.release_operation", return_value={"state": "failed", "error": "github-network"}):
+            result = runner.execute(workspace, destination, "setup-project", {
+                "include_roots": ["backend/src"], "exclude": [], "write_rules": True,
+            })
+        self.assertEqual(result["state"], "ok")
+        self.assertTrue((workspace / "AGENTS.md").is_file())
+        self.assertEqual(runner.check(workspace, destination)["state"], "current")
+        self.source.write_text("<?php\nfunction nested_beta() {}\n")
+        self.assertEqual(runner.check(workspace, destination)["state"], "dirty")
+        self.git("commit", "-qam", "update nested code")
+        self.assertEqual(runner.check(workspace, destination)["state"], "stale")
+        self.assertEqual(runner.execute(workspace, destination, "update-code", None)["state"], "updated")
+        self.assertEqual(runner.execute(workspace, destination, "document-queue", None)["documents"], 0)
+        nodes = runner.validate_graph(destination / "graph.json")["nodes"]
+        self.assertTrue(any(node.get("source_file") == "backend/src/main.php" for node in nodes))
+
     def test_initialize_only_on_request_and_ignore_the_index(self):
         destination = self.root / ".agents" / "custom-index"
         self.assertEqual(runner.execute(self.root, destination, "check", None)["state"], "missing")

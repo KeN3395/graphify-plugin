@@ -77,7 +77,7 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
                     .notify(project)
             } else {
                 val reason = when {
-                    state == "git-required" -> "Для создания индекса нужен Git-репозиторий с первым коммитом."
+                    state == "git-required" -> "Выберите папки одного Git-репозитория с первым коммитом."
                     state == "dirty" -> "В области индексации есть незакоммиченные изменения."
                     state == "busy" -> "Индекс занят другой операцией."
                     result["error"]?.asString == "agents-write" -> "Не удалось записать ссылку в AGENTS.md."
