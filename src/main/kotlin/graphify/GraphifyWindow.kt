@@ -2,6 +2,12 @@ package graphify
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.intellij.icons.AllIcons
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
@@ -12,6 +18,8 @@ import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBTabbedPane
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.content.ContentFactory
@@ -21,114 +29,136 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.combine
 import com.intellij.openapi.application.EDT
 import java.awt.BorderLayout
-import java.awt.FlowLayout
-import javax.swing.JButton
+import java.awt.Font
+import javax.swing.BoxLayout
+import javax.swing.JProgressBar
 import javax.swing.JLabel
-import javax.swing.JMenuItem
 import javax.swing.JComboBox
 import javax.swing.JTextField
 import javax.swing.JList
 import javax.swing.ListSelectionModel
-import javax.swing.JPopupMenu
 import javax.swing.JPanel
-import javax.swing.JTabbedPane
 
 internal class GraphifyWindow : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val graphify = project.service<GraphifyProject>()
-        val status = readOnlyText().apply {
-            font = JLabel().font
+        val headline = JBLabel().apply { font = font.deriveFont(Font.BOLD) }
+        val metadata = readOnlyText().apply {
+            font = headline.font.deriveFont(Font.PLAIN)
             isOpaque = false
-            border = JBUI.Borders.empty(2, 2, 4, 2)
+            border = JBUI.Borders.empty()
         }
-        val primary = JButton(IndexAction.UPDATE.label).apply {
-            isEnabled = false
-            putClientProperty("JButton.buttonType", "default")
-            addActionListener { graphify.state.value.action?.let(graphify::runIndexAction) }
-        }
-        val report = readOnlyText()
+        val report = readOnlyText().apply { font = headline.font.deriveFont(Font.PLAIN) }
         val log = readOnlyText()
-        val tabs = JTabbedPane().apply {
+        val tabs = JBTabbedPane().apply {
             addTab("Отчёт", JBScrollPane(report))
             addTab("Журнал", JBScrollPane(log))
         }
-        val operationStatus = JLabel()
-        val actions = JPanel(FlowLayout(FlowLayout.LEADING, JBUI.scale(6), 0)).apply {
-            add(primary)
-            add(JButton("Ещё").apply {
-                addActionListener {
-                    JPopupMenu().apply {
-                        fun item(label: String, action: () -> Unit) {
-                            add(JMenuItem(label).apply { addActionListener { action() } })
-                        }
-                        item("Открыть граф") { graphify.openGraph() }
-                        item("Найти узел") {
-                            val query = Messages.showInputDialog(project, "Символ, файл или сообщество", "Graphify", null)
-                            if (query != null) graphify.run("nodes", JsonObject().apply { addProperty("query", query) },
-                                resultAction = { showNodes(project, graphify, it) })
-                        }
-                        item("Запрос к графу") { showQuery(project, graphify) }
-                        item("Подключить MCP") {
-                            graphify.run("mcp", resultAction = { showMcp(project, it) })
-                        }
-                        item("Экспорт") { showExport(project, graphify) }
-                        item("Настроить Graphify") { showGraphifySetup(project, graphify) }
-                        item(IndexAction.UPDATE.label) { graphify.runIndexAction(IndexAction.UPDATE) }
-                        item("Обновить документацию") { graphify.run("update-docs") }
-                        item("Область индексации") {
-                            graphify.run("scope", resultAction = { showScope(project, graphify, it) })
-                        }
-                        item("Повторить кластеризацию") { graphify.run("recluster") }
-                        item("Полный реиндекс") { graphify.run("rebuild") }
-                        item("Удалить индекс") {
-                            if (Messages.showYesNoDialog(
-                                    project, "Переместить индекс в резервную копию?", "Graphify", null
-                                ) == Messages.YES) graphify.run("remove")
-                        }
-                        item("История и восстановление индекса") {
-                            graphify.run("backups", resultAction = { showBackups(project, graphify, it) })
-                        }
-                        item("Проверить свежесть") { graphify.refreshNow() }
-                        item("Настройки") {
-                            ShowSettingsUtil.getInstance().showSettingsDialog(project, GraphifyConfigurable::class.java)
-                        }
-                        item("Отменить текущую операцию") { graphify.cancelOperation() }
-                    }.show(this, 0, height)
-                }
-            })
+        val operationStatus = JBLabel()
+        val progress = JProgressBar().apply { isIndeterminate = true; isVisible = false }
+        val primary = object : DumbAwareAction(IndexAction.UPDATE.label, null, AllIcons.Actions.Refresh) {
+            override fun getActionUpdateThread() = ActionUpdateThread.EDT
+            override fun displayTextInToolbar() = true
+
+            override fun update(event: AnActionEvent) {
+                val snapshot = graphify.state.value
+                event.presentation.text = snapshot.action?.label ?: IndexAction.UPDATE.label
+                event.presentation.description = if (snapshot.action == IndexAction.UPDATE)
+                    "Обработать файлы кода, изменившиеся с последнего обновления индекса."
+                else snapshot.status.lineSequence().first()
+                event.presentation.isEnabled = snapshot.action != null && !graphify.busy.value
+            }
+
+            override fun actionPerformed(event: AnActionEvent) {
+                graphify.state.value.action?.let(graphify::runIndexAction)
+            }
         }
-        val panel = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
-            border = JBUI.Borders.empty(8)
-            add(JPanel(BorderLayout(0, JBUI.scale(6))).apply {
-                add(actions, BorderLayout.NORTH)
+        fun action(label: String, handler: () -> Unit) = object : DumbAwareAction(label) {
+            override fun actionPerformed(event: AnActionEvent) = handler()
+        }
+        val more = DefaultActionGroup("Действия Graphify", true).apply {
+            templatePresentation.icon = AllIcons.Actions.More
+            fun item(label: String, handler: () -> Unit) { add(action(label, handler)) }
+            item("Найти узел") {
+                val query = Messages.showInputDialog(project, "Символ, файл или сообщество", "Graphify", null)
+                if (query != null) graphify.run("nodes", JsonObject().apply { addProperty("query", query) },
+                    resultAction = { showNodes(project, graphify, it) })
+            }
+            item("Запрос к графу") { showQuery(project, graphify) }
+            item("Подключить MCP") {
+                graphify.run("mcp", resultAction = { showMcp(project, it) })
+            }
+            item("Экспорт") { showExport(project, graphify) }
+            item("Настроить Graphify") { showGraphifySetup(project, graphify) }
+            addSeparator()
+            item(IndexAction.UPDATE.label) { graphify.runIndexAction(IndexAction.UPDATE) }
+            item("Обновить документацию") { graphify.run("update-docs") }
+            item("Область индексации") {
+                graphify.run("scope", resultAction = { showScope(project, graphify, it) })
+            }
+            item("Повторить кластеризацию") { graphify.run("recluster") }
+            item("Полный реиндекс") { graphify.run("rebuild") }
+            item("Удалить индекс") {
+                if (Messages.showYesNoDialog(
+                        project, "Переместить индекс в резервную копию?", "Graphify", null
+                    ) == Messages.YES) graphify.run("remove")
+            }
+            item("История и восстановление индекса") {
+                graphify.run("backups", resultAction = { showBackups(project, graphify, it) })
+            }
+            addSeparator()
+            item("Проверить свежесть") { graphify.refreshNow() }
+            item("Настройки") {
+                ShowSettingsUtil.getInstance().showSettingsDialog(project, GraphifyConfigurable::class.java)
+            }
+            item("Отменить текущую операцию") { graphify.cancelOperation() }
+        }
+        val openGraph = object : DumbAwareAction("Открыть граф", null, AllIcons.Ide.External_link_arrow) {
+            override fun getActionUpdateThread() = ActionUpdateThread.EDT
+            override fun update(event: AnActionEvent) {
+                event.presentation.isEnabled = graphify.state.value.indexSeen
+            }
+            override fun actionPerformed(event: AnActionEvent) = graphify.openGraph()
+        }
+        val toolbar = ActionManager.getInstance().createActionToolbar(
+            "Graphify.ToolWindow", DefaultActionGroup(primary, openGraph, more), true
+        )
+        val status = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            border = JBUI.Borders.empty(6, 8)
+            for (component in listOf(headline, metadata, progress, operationStatus)) {
+                component.alignmentX = java.awt.Component.LEFT_ALIGNMENT
+                add(component)
+            }
+        }
+        val panel = JPanel(BorderLayout()).apply {
+            add(JPanel(BorderLayout()).apply {
+                add(toolbar.component, BorderLayout.NORTH)
                 add(status, BorderLayout.CENTER)
-                add(operationStatus, BorderLayout.SOUTH)
             }, BorderLayout.NORTH)
             add(tabs, BorderLayout.CENTER)
         }
+        toolbar.targetComponent = panel
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
         val content = ContentFactory.getInstance().createContent(panel, "", false)
         content.setDisposer { scope.cancel() }
         toolWindow.contentManager.addContent(content)
         scope.launch {
-            graphify.operationStatus.collect {
-                operationStatus.text = it.lineSequence().firstOrNull().orEmpty()
-                operationStatus.isVisible = it.isNotBlank()
-            }
-        }
-        scope.launch { graphify.busy.collect { primary.isEnabled = !it && graphify.state.value.action != null } }
-        scope.launch {
-            graphify.state.collect {
-                primary.text = it.action?.label ?: IndexAction.UPDATE.label
-                primary.isEnabled = it.action != null && !graphify.busy.value
-                primary.toolTipText = if (it.action == IndexAction.UPDATE)
-                    "Обработать изменённые файлы кода после последнего обновления индекса."
-                else it.status.lineSequence().first()
-                replaceText(status, it.status)
-                replaceText(report, it.report.ifEmpty { "Отчёт отсутствует." })
-                replaceText(log, it.log.ifEmpty { "Журнал отсутствует." })
+            combine(graphify.state, graphify.busy, graphify.operationStatus) { snapshot, busy, message ->
+                Triple(snapshot, busy, message)
+            }.collect { (snapshot, busy, message) ->
+                headline.text = snapshot.status.lineSequence().first()
+                replaceText(metadata, snapshot.status.substringAfter('\n', ""))
+                metadata.isVisible = metadata.text.isNotBlank()
+                progress.isVisible = busy
+                operationStatus.text = message.lineSequence().firstOrNull().orEmpty()
+                operationStatus.isVisible = message.isNotBlank()
+                replaceText(report, snapshot.report.ifEmpty { "Отчёт отсутствует." })
+                replaceText(log, snapshot.log.ifEmpty { "Журнал отсутствует." })
+                toolbar.updateActionsImmediately()
             }
         }
     }
