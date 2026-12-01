@@ -28,7 +28,7 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
         override fun createCenterPanel() = panel {
             row {
                 comment("Мастер создаст локальный индекс и загрузит актуальный навык с GitHub. " +
-                    "При необходимости он установит движок Graphify из PyPI в отдельное окружение.")
+                    "При необходимости мастер скачает Python и Graphify в отдельное окружение PhpStorm.")
             }
             row {
                 comment("Для семантической индексации документов можно настроить " +

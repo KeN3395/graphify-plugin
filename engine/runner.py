@@ -816,7 +816,10 @@ def log_operation(out, operation, result):
     }:
         return
     try:
-        fd = os.open(out / "ide-update.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        log = out / "ide-update.log"
+        if log.is_symlink():
+            return
+        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             fields = {"time": datetime.now(timezone.utc).isoformat(), "operation": operation}
             fields.update({key: result[key] for key in ("state", "error", "documents", "layer_warnings", "reason", "indexed", "removed", "failed_chunks", "http_status")

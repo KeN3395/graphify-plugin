@@ -231,19 +231,16 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                         }
                 }
                 row {
-                    button("Подготовить окружение") {
-                        if (Messages.showYesNoDialog(
-                                project, "При необходимости установить Graphify из PyPI в отдельное окружение?",
-                                "Graphify", null
-                            ) == Messages.YES) graphify.prepareRuntime {
-                            pythonField.text = settings.pythonPath
-                            Messages.showInfoMessage(project, "Окружение Graphify готово.", "Graphify")
-                        }
-                    }
                     button("Мастер окружения") {
-                        graphify.run("capabilities", resultAction = { showEnvironmentWizard(project, it) })
-                    }.comment("Проверяет сохранённый путь к Python и предлагает команду установки компонентов.")
-
+                        graphify.inspectRuntime { status ->
+                            showEnvironmentWizard(project, status) {
+                                graphify.prepareRuntime {
+                                    pythonField.text = settings.pythonPath
+                                    Messages.showInfoMessage(project, "Окружение Graphify готово.", "Graphify")
+                                }
+                            }
+                        }
+                    }.comment("Проверяет Git, Python и пакеты. При необходимости устанавливает Python и Graphify.")
                 }
             }
             group("Модель для индексации документации") {

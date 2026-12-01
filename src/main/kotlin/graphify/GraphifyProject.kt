@@ -126,6 +126,16 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         }
     }
 
+    fun inspectRuntime(completed: (String) -> Unit) {
+        if (!project.isTrusted()) return
+        val settings = project.service<GraphifySettings>()
+        scope.launch(Dispatchers.EDT) {
+            val status = GraphifyRuntime.inspect(settings.pythonPath)
+            val gitStatus = project.basePath?.let { GraphifyBootstrap.gitIssue(Path.of(it)) }
+            completed(listOf(status, gitStatus ?: "Git: доступен, первый коммит найден.").joinToString("\n\n"))
+        }
+    }
+
     fun prepareRuntime(onReady: () -> Unit) {
         if (!project.isTrusted()) {
             Messages.showErrorDialog(project, "Настройка Graphify доступна в доверенном проекте.", "Graphify")
@@ -190,7 +200,12 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 }
             }
             val result = try {
-                settings.pythonPath = GraphifyRuntime.prepare(settings.pythonPath, requireOpenAi = settings.providerUrl.isNotBlank(), onProgress = ::showStage).toString()
+                operationText.value = "Проверка Git и первого коммита…"
+                val gitIssue = GraphifyBootstrap.gitIssue(root)
+                check(gitIssue == null) { gitIssue.orEmpty() }
+                operationText.value = "Поиск совместимого Python и Graphify…"
+                settings.pythonPath = GraphifyRuntime.prepare(settings.pythonPath,
+                    requireOpenAi = settings.providerUrl.isNotBlank(), onProgress = ::showStage).toString()
                 operationText.value = "Сохранение области индексации…"
                 GraphifyRunner.execute(project, root, root.resolve(relative), settings.state, "setup-project", request,
                     onProgress = { stage ->
