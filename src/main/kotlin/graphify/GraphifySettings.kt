@@ -30,20 +30,20 @@ internal class GraphifySettings :
     SerializablePersistentStateComponent<GraphifySettings.Values>(Values()) {
 
     data class Values(
-        val indexDirectory: String = ".agents/graphify",
-        val notificationsEnabled: Boolean = true,
-        val pythonPath: String = Path.of(System.getProperty("user.home"), ".local/share/graphify/bin/python").toString(),
-        val providerUrl: String = "",
-        val providerModel: String = "",
-        val providerTimeout: String = "60",
-        val providerConcurrency: String = "1",
-        val autoUpdate: Boolean = false,
-        val backupRetention: String = "5",
-        val onboardingEnabled: Boolean = true,
-        val indexUsedBefore: Boolean = false,
-        val syncAgentRules: Boolean = false,
-        val skillUpdateChecks: Boolean = true,
-        val lastSkillCheck: Long = 0,
+        @JvmField var indexDirectory: String = ".agents/graphify",
+        @JvmField var notificationsEnabled: Boolean = true,
+        @JvmField var pythonPath: String = Path.of(System.getProperty("user.home"), ".local/share/graphify/bin/python").toString(),
+        @JvmField var providerUrl: String = "",
+        @JvmField var providerModel: String = "",
+        @JvmField var providerTimeout: String = "60",
+        @JvmField var providerConcurrency: String = "1",
+        @JvmField var autoUpdate: Boolean = false,
+        @JvmField var backupRetention: String = "5",
+        @JvmField var onboardingEnabled: Boolean = true,
+        @JvmField var indexUsedBefore: Boolean = false,
+        @JvmField var syncAgentRules: Boolean = false,
+        @JvmField var skillUpdateChecks: Boolean = true,
+        @JvmField var lastSkillCheck: Long = 0,
     )
 
     var indexDirectory: String

@@ -544,7 +544,18 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     }
 
     private fun documentReason(result: JsonObject): String? = when (result["reason"]?.asString) {
-        "provider-not-configured" -> "Запросы не отправлялись. Укажите URL, модель и ключ в настройках Graphify."
+        "provider-not-configured" -> {
+            val fields = result.getAsJsonArray("missing_provider_fields")?.mapNotNull {
+                when (it.asString) {
+                    "url" -> "адрес API"
+                    "model" -> "модель"
+                    "key" -> "ключ для этого адреса"
+                    else -> null
+                }
+            }.orEmpty()
+            if (fields.isEmpty()) "Запросы не отправлялись. Проверьте профиль провайдера в настройках Graphify."
+            else "Запросы не отправлялись. Проверьте следующие поля: ${fields.joinToString()}."
+        }
         "provider-timeout" -> "Провайдер не ответил вовремя."
         "provider-error" -> result["http_status"]?.asInt?.let { "Провайдер вернул HTTP $it." }
             ?: "Не удалось выполнить запрос к провайдеру."

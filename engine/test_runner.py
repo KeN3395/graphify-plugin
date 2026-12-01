@@ -128,7 +128,9 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual(queue["files"], [{"path": "src/guide.md", "changed": False}])
 
         with patch.dict(os.environ, {"OPENAI_BASE_URL": "", "OPENAI_MODEL": "", "OPENAI_API_KEY": ""}):
-            self.assertEqual(self.run_operation("update-docs")["reason"], "provider-not-configured")
+            result = self.run_operation("update-docs")
+            self.assertEqual(result["reason"], "provider-not-configured")
+            self.assertEqual(result["missing_provider_fields"], ["url", "model", "key"])
         attempt = json.loads((self.out / "documents-attempt.json").read_text())
         self.assertEqual(attempt["files"], ["src/guide.md"])
         self.assertNotIn("destination", attempt)

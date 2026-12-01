@@ -247,8 +247,11 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
     base = urlsplit(os.environ.get("OPENAI_BASE_URL", ""))
     key = os.environ.get("OPENAI_API_KEY")
     model = os.environ.get("OPENAI_MODEL")
-    if base.scheme != "https" or not base.hostname or not key or not model:
-        attempt["reason"] = "provider-not-configured"
+    missing = [name for name, available in (
+        ("url", base.scheme == "https" and base.hostname), ("model", model), ("key", key),
+    ) if not available]
+    if missing:
+        attempt.update(reason="provider-not-configured", missing_provider_fields=missing)
         return None
     # Only publish the origin. An endpoint path, user info or query may contain credentials.
     attempt.update(destination=f"{base.scheme}://{base.netloc.rsplit('@', 1)[-1]}", model=model if model != key else "",
@@ -777,7 +780,7 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
                 write_document_state(out, "documents-attempt.json", attempt)
                 result = update_index(root, out, operation, scope, paths, keep, attempt, progress)
                 attempt["state"] = result["state"]
-                return {**result, **{key: attempt[key] for key in ("reason", "indexed", "removed", "failed_chunks", "http_status")
+                return {**result, **{key: attempt[key] for key in ("reason", "indexed", "removed", "failed_chunks", "http_status", "missing_provider_fields")
                                      if key in attempt}}
             except Cancelled:
                 attempt["state"] = "cancelled"
