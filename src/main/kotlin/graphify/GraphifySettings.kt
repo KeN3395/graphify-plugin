@@ -9,10 +9,20 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.options.BoundConfigurable
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogPanel
+import com.intellij.icons.AllIcons
+import com.intellij.openapi.ui.Messages
+import com.intellij.ui.DocumentAdapter
+import com.intellij.ui.JBColor
+import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.panel
+import com.intellij.util.ui.JBUI
+import java.awt.BorderLayout
+import java.awt.Font
 import java.net.URI
+import javax.swing.JPanel
+import javax.swing.event.DocumentEvent
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 
@@ -99,7 +109,60 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
         var token: javax.swing.JPasswordField? = null
         val urlField = com.intellij.ui.components.JBTextField(28)
         val modelField = com.intellij.openapi.ui.ComboBox<String>().apply { isEditable = true }
-        val feedback = com.intellij.ui.components.JBLabel()
+        val keyStatus = com.intellij.ui.components.JBLabel()
+        val feedback = com.intellij.ui.components.JBTextArea().apply {
+            isEditable = false
+            isOpaque = false
+            lineWrap = true
+            wrapStyleWord = true
+            rows = 2
+        }
+        val feedbackIcon = com.intellij.ui.components.JBLabel().apply {
+            verticalAlignment = javax.swing.SwingConstants.TOP
+            border = JBUI.Borders.emptyTop(2)
+        }
+        val feedbackPanel = JPanel(BorderLayout(JBUI.scale(9), 0)).apply {
+            border = JBUI.Borders.empty(8, 10)
+            add(feedbackIcon, BorderLayout.WEST)
+            add(feedback, BorderLayout.CENTER)
+            isVisible = false
+        }
+        fun showFeedback(message: String, error: Boolean = false) {
+            feedbackPanel.background = if (error)
+                JBColor.namedColor("ValidationTooltip.errorBackground", JBColor(0xFFF0EF, 0x482C31))
+            else JBColor.namedColor("Notification.background", JBColor(0xEBF4FF, 0x243947))
+            feedbackIcon.icon = if (error) AllIcons.General.Error else AllIcons.General.Information
+            feedback.text = message
+            feedback.caretPosition = 0
+            feedbackPanel.isVisible = true
+        }
+        fun refreshKeyStatus() {
+            val url = urlField.text.trim()
+            if (url.isBlank()) {
+                keyStatus.text = "Укажите адрес API"
+                return
+            }
+            keyStatus.text = "Проверяю хранилище…"
+            graphify.checkSavedToken(url) { saved ->
+                if (url != urlField.text.trim()) return@checkSavedToken
+                keyStatus.text = when (saved) {
+                    true -> "Ключ сохранён в PasswordSafe"
+                    false -> "Для этого адреса ключ не сохранён"
+                    null -> "Хранилище ключей недоступно"
+                }
+                keyStatus.font = keyStatus.font.deriveFont(if (saved == true) Font.BOLD else Font.PLAIN)
+            }
+        }
+        val keyTimer = javax.swing.Timer(350) { refreshKeyStatus() }.apply { isRepeats = false }
+        urlField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                val selected = modelField.editor.item
+                modelField.model = javax.swing.DefaultComboBoxModel()
+                modelField.editor.item = selected
+                feedbackPanel.isVisible = false
+                keyTimer.restart()
+            }
+        })
         var checking = false
         fun selectedModel() = modelField.editor.item?.toString()?.trim().orEmpty()
         fun checkProvider(loadModels: Boolean) {
@@ -109,23 +172,23 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                 (if (value.isNotEmpty()) String(value) else null).also { value.fill('\u0000') }
             }
             checking = true
-            feedback.text = if (loadModels) "Загружаю модели…" else "Проверяю модель…"
+            showFeedback(if (loadModels) "Загружаю список моделей…" else "Проверяю модель…")
             val config = settings.state.copy(providerUrl = url, providerModel = selectedModel())
             graphify.checkProvider(config, key, if (loadModels) "provider-models" else "test-provider") { result ->
                 checking = false
                 if (url != urlField.text.trim()) {
-                    feedback.text = "URL изменился. Загрузите модели для нового адреса."
+                    showFeedback("Адрес API изменился. Загрузите модели для нового адреса.")
                 } else if (result["state"]?.asString != "ok") {
-                    feedback.text = providerError(result)
+                    showFeedback(providerError(result), error = true)
                 } else if (loadModels) {
                     val models = result["models"].asJsonArray.map { it.asString }
                     val previous = selectedModel()
                     modelField.model = javax.swing.DefaultComboBoxModel(models.toTypedArray())
                     modelField.selectedItem = previous.takeIf { it in models }
                     modelField.editor.item = previous.takeIf { it in models }.orEmpty()
-                    feedback.text = "Доступно моделей: ${models.size}. Выберите модель."
+                    showFeedback("Доступно моделей: ${models.size}. Выберите модель в списке выше.")
                 } else {
-                    feedback.text = "Модель ответила на тестовый запрос."
+                    showFeedback("Проверка прошла. Модель ответила на тестовый запрос.")
                 }
             }
         }
@@ -177,9 +240,14 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
 
                 }
             }
-            group("Семантическая индексация") {
+            group("Модель для индексации документации") {
+                row {
+                    comment("Действие «Обновить документацию» отправляет текст изменённых документов " +
+                        "на указанный сервер, чтобы извлечь понятия и связи для графа. Индекс кода строится локально.")
+                }
+
                 row("URL API:") {
-                    cell(urlField).bindText(settings::providerUrl)
+                    cell(urlField).align(AlignX.FILL).resizableColumn().bindText(settings::providerUrl)
                         .comment("OpenAI-совместимый HTTPS URL. Пустое поле оставляет режим «Только код».")
                         .validationOnApply {
                             val text = it.text.trim()
@@ -189,29 +257,38 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                             else error("Укажите HTTPS URL API без учётных данных или параметров.")
                         }
                 }
-                row("Модель:") {
-                    cell(modelField)
-                    button("Загрузить модели") { checkProvider(loadModels = true) }
+                row("Ключ API:") {
+                    passwordField().also { token = it.component }.align(AlignX.FILL).resizableColumn()
+                        .comment("Введите ключ для подключения или замены. Сохранённый ключ остаётся в хранилище PhpStorm.")
                 }
+                row("Хранилище:") { cell(keyStatus).align(AlignX.FILL).resizableColumn() }
+                row("Модель:") { cell(modelField).align(AlignX.FILL).resizableColumn() }
                 row("Тайм-аут запроса, с:") {
-                    textField().bindText(settings::providerTimeout).validationOnApply {
+                    textField().align(AlignX.FILL).resizableColumn().bindText(settings::providerTimeout).validationOnApply {
                         if (it.text.trim().toIntOrNull() in 1..600) null else error("От 1 до 600 секунд.")
                     }
                 }
                 row("Параллельные запросы:") {
-                    textField().bindText(settings::providerConcurrency).validationOnApply {
+                    textField().align(AlignX.FILL).resizableColumn().bindText(settings::providerConcurrency).validationOnApply {
                         if (it.text.trim().toIntOrNull() in 1..8) null else error("От 1 до 8 запросов.")
                     }
                 }
-                row("Новый ключ API:") {
-                    passwordField().also { token = it.component }
-                        .comment("Сохраните изменения, чтобы записать ключ в хранилище паролей PhpStorm.")
-                }
                 row {
-                    button("Удалить сохранённый ключ") { graphify.storeToken(null) }
+                    button("Загрузить модели") { checkProvider(loadModels = true) }
                     button("Проверить модель") { checkProvider(loadModels = false) }
+                    button("Удалить сохранённый ключ") {
+                        val endpoint = urlField.text.trim()
+                        if (endpoint.isNotBlank() && Messages.showYesNoDialog(
+                                project, "Удалить ключ для указанного адреса API?", "Graphify", null
+                            ) == Messages.YES) {
+                            graphify.storeToken(endpoint, null) { removed ->
+                                showFeedback(if (removed) "Сохранённый ключ удалён." else "Не удалось удалить ключ.", !removed)
+                                refreshKeyStatus()
+                            }
+                        }
+                    }
                 }
-                row { cell(feedback) }
+                row { cell(feedbackPanel).align(AlignX.FILL).resizableColumn() }
             }
             onIsModified { selectedModel() != settings.providerModel }
             onIsModified { token?.password?.let { value ->
@@ -221,12 +298,16 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                 token?.text = ""
                 modelField.model = javax.swing.DefaultComboBoxModel()
                 modelField.editor.item = settings.providerModel
-                feedback.text = ""
+                feedbackPanel.isVisible = false
+                refreshKeyStatus()
             }
             onApply {
                 settings.providerModel = selectedModel()
                 token?.password?.let {
-                    if (it.isNotEmpty()) graphify.storeToken(String(it))
+                    if (it.isNotEmpty()) graphify.storeToken(urlField.text.trim(), String(it)) { stored ->
+                        showFeedback(if (stored) "Ключ сохранён в PasswordSafe." else "Не удалось сохранить ключ.", !stored)
+                        refreshKeyStatus()
+                    }
                     it.fill('\u0000')
                 }
                 token?.text = ""

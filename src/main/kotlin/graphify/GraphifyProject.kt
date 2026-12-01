@@ -78,13 +78,27 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         else action.operation?.let { run(it) }
     }
 
-    fun storeToken(token: String?) {
-        val endpoint = project.service<GraphifySettings>().providerUrl
+    fun storeToken(endpoint: String, token: String?, completed: (Boolean) -> Unit) {
         if (endpoint.isBlank()) return
         val previous = credentialJob
-        credentialJob = scope.launch(Dispatchers.IO) {
+        credentialJob = scope.launch(Dispatchers.EDT) {
             previous?.join()
-            PasswordSafe.instance.setPassword(providerCredentials(project, endpoint), token)
+            val stored = withContext(Dispatchers.IO) {
+                runCatching { PasswordSafe.instance.setPassword(providerCredentials(project, endpoint), token) }.isSuccess
+            }
+            completed(stored)
+        }
+    }
+
+    fun checkSavedToken(endpoint: String, completed: (Boolean?) -> Unit) {
+        scope.launch(Dispatchers.EDT) {
+            credentialJob?.join()
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    !PasswordSafe.instance.getPassword(providerCredentials(project, endpoint)).isNullOrEmpty()
+                }.getOrNull()
+            }
+            completed(saved)
         }
     }
 
