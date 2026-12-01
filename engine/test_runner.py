@@ -145,6 +145,38 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual(result["state"], "ok")
         self.assertFalse((self.out / ".scope_changed").exists())
 
+    def test_wizard_creates_graph_pointer_and_latest_project_skill(self):
+        import skill_release
+        agents = self.root / "AGENTS.md"
+        agents.write_text("# Project rules\n")
+
+        def upstream(url):
+            if url == skill_release.RELEASES:
+                return json.dumps({"tag_name": "v0.9.124"}).encode()
+            if url.endswith("skill-agents.md"):
+                return b"---\nname: graphify\n---\n# Latest Graphify\nSee references/query.md.\n"
+            return b"# Reference\n"
+
+        with patch.object(skill_release, "fetch", side_effect=upstream):
+            result = self.run_operation("setup-project", {
+                "include_roots": ["src"], "exclude": ["*.png"], "write_rules": True,
+            })
+            self.assertEqual(result["state"], "ok")
+            self.assertEqual(result["skill_release"], "v0.9.124")
+            self.assertTrue((self.out / "graph.json").is_file())
+            self.assertEqual(json.loads((self.out / "scope.json").read_text())["include_roots"], ["src"])
+            self.assertIn("# Project rules", agents.read_text())
+            self.assertEqual(agents.read_text().count("graphify:managed:start"), 1)
+            skill = self.root / ".agents/skills/graphify"
+            entry = (skill / "SKILL.md").read_text()
+            self.assertIn("# Latest Graphify", entry)
+            self.assertIn("../../graphify/AGENT_RULES.md", entry)
+            self.assertIn("upstream-v0.9.124/references/query.md", entry)
+            self.assertTrue((skill / "upstream-v0.9.124/references/query.md").is_file())
+            final = self.run_operation("setup-project", {"write_rules": True})
+            self.assertEqual(final["skill"], "current")
+            self.assertEqual(agents.read_text().count("graphify:managed:start"), 1)
+
     def test_applying_index_settings_updates_scope_and_rule_files(self):
         self.run_operation("rebuild")
         agents = self.root / "AGENTS.md"

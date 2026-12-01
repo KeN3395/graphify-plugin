@@ -13,16 +13,17 @@ internal class GraphifyIndexFields(
     private val project: Project,
     private val graphify: GraphifyProject,
     initialDirectory: String,
+    initialRoots: String = "",
 ) {
     val directory = com.intellij.ui.components.JBTextField(initialDirectory, 32)
-    private val roots = com.intellij.ui.components.JBTextArea(3, 32)
+    private val roots = com.intellij.ui.components.JBTextArea(initialRoots, 3, 32)
     private val exclusions = com.intellij.ui.components.JBTextArea(3, 32)
     val writeAutomatically = com.intellij.ui.components.JBCheckBox("Синхронизировать ссылку в корневом AGENTS.md")
-    private var baselineRoots = ""
+    private var baselineRoots = initialRoots
     private var baselineExclusions = ""
     private var sequence = 0
 
-    fun rows(panel: Panel) = with(panel) {
+    fun rows(panel: Panel, setup: Boolean = false) = with(panel) {
         row("Каталог индекса:") {
             cell(directory).align(AlignX.FILL).resizableColumn()
                 .comment("Путь от корня проекта. По умолчанию .agents/graphify.")
@@ -39,8 +40,11 @@ internal class GraphifyIndexFields(
             scrollCell(exclusions).align(AlignX.FILL).resizableColumn()
                 .comment("По одному шаблону на строку.")
         }
-        row { cell(writeAutomatically) }
         row {
+            if (setup) writeAutomatically.text = "Добавить ссылку в корневой AGENTS.md"
+            cell(writeAutomatically)
+        }
+        if (!setup) row {
             button("Скопировать ссылку для AGENTS.md") { copyRules() }
             button("Добавить ссылку") {
                 if (Messages.showYesNoDialog(
@@ -75,6 +79,8 @@ internal class GraphifyIndexFields(
             }
         }
     }
+
+    fun setupRequest() = request(save = true, write = writeAutomatically.isSelected)
 
     private fun copyRules() {
         graphify.configureIndex(directory.text.trim(), request(save = false, write = false).apply { addProperty("prepare_rules", true) }) { result ->

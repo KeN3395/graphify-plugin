@@ -20,7 +20,7 @@ from status import check, git, git_pathspec, visible_changes, working_changes
 
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "graph.json")
-OPERATIONS = ("check", "scope", "save-scope", "index-settings", "skill-release", "skill-update", "update-code", "update-docs",
+OPERATIONS = ("check", "scope", "save-scope", "index-settings", "setup-project", "skill-release", "skill-update", "update-code", "update-docs",
               "test-provider", "provider-models", "backups", "prune-backups", "initialize", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
 
 
@@ -535,8 +535,8 @@ def index_settings(root, out, data):
             if not locked:
                 return {"state": "busy"}
             ensure_index_ignored(out)
-            if data.get("save") and changed:
-                scope.update(include_roots=[str(root / path) for path in paths], exclude=patterns)
+            if data.get("save") and (changed or not scope_file.is_file()):
+                scope.update(include_roots=paths, exclude=patterns)
                 with tempfile.TemporaryDirectory(dir=out) as temp:
                     candidate = Path(temp) / "scope.json"
                     candidate.write_text(json.dumps(scope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -567,6 +567,24 @@ def execute(root, out, operation, data, keep=5):
         return check(root, out)
     if operation == "index-settings":
         return index_settings(root, out, data)
+    if operation == "setup-project":
+        from skill_release import installed_release, release_operation
+
+        data = data or {}
+        settings = index_settings(root, out, {**data, "save": True, "write_rules": False})
+        if settings["state"] != "ok":
+            return settings
+        graph = execute(root, out, "initialize", None, keep)
+        if graph["state"] not in ("updated", "partial", "current"):
+            return graph
+        release = release_operation(out, "skill-release", None)
+        if release["state"] == "ok" and (release["available"] or not installed_release(out)):
+            release = release_operation(out, "skill-update", {"release": release["release"]})
+        rules = index_settings(root, out, {"prepare_rules": True, "write_rules": data.get("write_rules")})
+        if rules["state"] != "ok":
+            return rules
+        return {**rules, "skill_release": release.get("release"), "skill_error": release.get("error"),
+                "documents_pending": graph["state"] == "partial"}
     if operation in ("skill-release", "skill-update"):
         from skill_release import release_operation
         result = release_operation(out, operation, data)
@@ -637,7 +655,7 @@ def execute(root, out, operation, data, keep=5):
                 except (ValueError, TypeError):
                     previous_paths = []
                 if paths != previous_paths or patterns != scope.get("exclude", []):
-                    scope.update(include_roots=[str(root / path) for path in paths], exclude=patterns)
+                    scope.update(include_roots=paths, exclude=patterns)
                     with tempfile.TemporaryDirectory(dir=out) as temp:
                         candidate = Path(temp) / "scope.json"
                         candidate.write_text(json.dumps(scope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -706,7 +724,7 @@ def main():
                 raise ValueError("index must use a dedicated directory")
             out = destination
             os.environ["GRAPHIFY_OUT"] = str(out)
-            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "index-settings", "skill-update", "nodes", "navigate", "export", "restore") and not sys.stdin.isatty() else None
+            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "index-settings", "setup-project", "skill-update", "nodes", "navigate", "export", "restore") and not sys.stdin.isatty() else None
             if args.operation not in ("check", "test-provider", "provider-models", "index-settings", "skill-release", "skill-update") and version("graphifyy") != "0.9.96":
                 raise ValueError("unsupported Graphify version")
             with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):

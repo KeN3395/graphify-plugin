@@ -71,12 +71,33 @@ def install_skill(root, out):
     current = file.read_text(encoding="utf-8") if file.is_file() else ""
     if file.exists() and SKILL_MARKER not in current.splitlines():
         return "existing"
+    from skill_release import installed_release
+
+    relative = quote(Path(os.path.relpath(out / RULES_FILE, folder)).as_posix(), safe="/")
+    release = installed_release(out)
     template = Path(__file__).with_name("graphify_skill.md").read_text(encoding="utf-8")
-    relative = os.path.relpath(out / RULES_FILE, folder)
-    content = template.replace("@RULES_LINK@", quote(Path(relative).as_posix(), safe="/"))
+    content = template.replace("@RULES_LINK@", relative)
+    folder.mkdir(parents=True, exist_ok=True)
+    if release:
+        source = out / "upstream-skill" / release
+        upstream = (source / "SKILL.md").read_text(encoding="utf-8")
+        frontmatter_end = upstream.index("\n---\n", len("---\n")) + len("\n---\n")
+        reference_dir = f"upstream-{release}"
+        target_refs = folder / reference_dir
+        if target_refs.is_symlink():
+            raise ValueError("invalid project skill references")
+        if not target_refs.exists():
+            with tempfile.TemporaryDirectory(prefix=".graphify-reference-", dir=folder) as temp:
+                package = Path(temp) / reference_dir
+                shutil.copytree(source / "references", package / "references")
+                os.replace(package, target_refs)
+        project_workflow = content.split(SKILL_MARKER, 1)[1].strip()
+        content = upstream[:frontmatter_end] + "\n" + SKILL_MARKER + "\n\n"
+        content += f"Upstream release: {release}. The project workflow below takes precedence.\n\n"
+        content += project_workflow + "\n\n# Upstream reference\n\n"
+        content += upstream[frontmatter_end:].replace("references/", f"{reference_dir}/references/")
     if content == current:
         return "current"
-    folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".graphify-skill-", dir=folder) as temp:
         target = Path(temp) / "SKILL.md"
         target.write_text(content, encoding="utf-8")

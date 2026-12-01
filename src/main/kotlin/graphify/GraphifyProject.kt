@@ -168,6 +168,19 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         }
     }
 
+    fun setupProject(directory: String, request: JsonObject, completed: (JsonObject) -> Unit) {
+        if (operationJob?.isCompleted == false || operationRunning.value) return
+        operationRunning.value = true
+        operationText.value = "Создаю индекс и устанавливаю навык Graphify…"
+        ToolWindowManager.getInstance(project).getToolWindow("Graphify")?.activate(null)
+        configureIndex(directory, request, "setup-project") { result ->
+            operationRunning.value = false
+            operationText.value = if (result["state"]?.asString == "ok") "Настройка завершена."
+            else "Настройка Graphify требует внимания."
+            completed(result)
+        }
+    }
+
     private var skillCheckRunning = false
 
     fun checkSkillRelease(interactive: Boolean = true) {
@@ -233,7 +246,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
 
     fun run(operation: String, data: JsonObject? = null, showResult: Boolean = true,
             resultAction: ((JsonObject) -> Unit)? = null) {
-        if (!project.isTrusted() || operationJob?.isCompleted == false) return
+        if (!project.isTrusted() || operationRunning.value || operationJob?.isCompleted == false) return
         val root = project.basePath?.let(Path::of) ?: return
         val settings = project.service<GraphifySettings>()
         val out = settings.indexPath(root) ?: return

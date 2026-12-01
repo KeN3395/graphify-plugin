@@ -3,30 +3,35 @@ package graphify
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.dsl.builder.panel
 
 internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
     val settings = project.service<GraphifySettings>()
-    val fields = GraphifyIndexFields(project, graphify, settings.indexDirectory)
+    val fields = GraphifyIndexFields(project, graphify, settings.indexDirectory, initialRoots = ".")
     fields.writeAutomatically.isSelected = settings.syncAgentRules || !settings.state.indexUsedBefore
     fields.reset()
     val skip = JBCheckBox("Не показывать снова", !settings.onboardingEnabled)
     val dialog = object : DialogWrapper(project) {
         init {
             title = "Настроить Graphify"
-            setOKButtonText("Создать индекс")
+            setOKButtonText("Настроить и создать индекс")
             setCancelButtonText("Позже")
             init()
         }
 
         override fun createCenterPanel() = panel {
             row {
-                comment("Мастер подготовит Graphify и проектный навык для агентов. " +
-                    "Если Graphify ещё не установлен, плагин загрузит его из PyPI в отдельное окружение.")
+                comment("Мастер создаст локальный индекс и загрузит актуальный навык с GitHub. " +
+                    "При необходимости он установит движок Graphify из PyPI в отдельное окружение.")
             }
-            fields.rows(this)
+            row {
+                comment("Для семантики документов можно отдельно настроить корпоративный Qwen " +
+                    "или другой OpenAI-совместимый API в Settings → Tools → Graphify.")
+            }
+            fields.rows(this, setup = true)
             row { cell(skip) }
         }
 
@@ -42,12 +47,40 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
     if (accepted) {
         val directory = fields.directory.text.trim()
         val sync = fields.writeAutomatically.isSelected
+        val request = fields.setupRequest()
         graphify.prepareRuntime {
-            fields.apply {
-                settings.indexDirectory = directory
-                settings.syncAgentRules = sync
-                graphify.run("initialize")
-                graphify.checkSkillRelease(interactive = false)
+            graphify.setupProject(directory, request) { result ->
+                val state = result["state"]?.asString
+                if (state == "ok") {
+                    settings.indexDirectory = directory
+                    settings.syncAgentRules = sync
+                    settings.markIndexUsed()
+                    val currentSkill = result["skill"]?.asString == "existing"
+                    val release = result["skill_release"]?.takeUnless { it.isJsonNull }?.asString
+                    val skillError = result["skill_error"]?.takeUnless { it.isJsonNull }?.asString
+                    val notes = buildList {
+                        add("Индекс Graphify готов.")
+                        when {
+                            currentSkill -> add("Существующий проектный навык сохранён.")
+                            skillError != null -> add("GitHub недоступен. Используется встроенный навык. " +
+                                "Повторите проверку обновлений из настроек Graphify.")
+                            release != null -> add("Проектный навык: $release.")
+                        }
+                        if (sync) add("Ссылка на инструкции добавлена в AGENTS.md.")
+                        if (result["documents_pending"]?.asBoolean == true)
+                            add("Семантику документов можно обновить отдельно после настройки модели.")
+                    }
+                    Messages.showInfoMessage(project, notes.joinToString("\n"), "Graphify")
+                } else {
+                    val reason = when {
+                        state == "git-required" -> "Для создания индекса нужен Git-репозиторий с первым коммитом."
+                        state == "dirty" -> "В области индексации есть незакоммиченные изменения."
+                        state == "busy" -> "Индекс занят другой операцией."
+                        result["error"]?.asString == "agents-write" -> "Не удалось записать ссылку в AGENTS.md."
+                        else -> "Проверьте каталог индекса, область сканирования и окружение Graphify."
+                    }
+                    Messages.showErrorDialog(project, reason, "Graphify")
+                }
             }
         }
     }
