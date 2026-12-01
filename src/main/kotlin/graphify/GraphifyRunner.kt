@@ -46,14 +46,16 @@ internal object GraphifyRunner {
             if (onProgress != null) builder.command().addAll(listOf("--progress-file", progress.toString()))
             val environment = builder.environment()
             environment.keys.removeIf { it.startsWith("OPENAI_") || it.startsWith("GRAPHIFY_") || it == "PYTHONPATH" }
-            if (operation in setOf("update-docs", "test-provider", "provider-models") && settings.providerUrl.isNotBlank()) {
+            if (operation in setOf("update-docs", "test-provider", "provider-models", "document-queue") && settings.providerUrl.isNotBlank()) {
                 environment["OPENAI_BASE_URL"] = settings.providerUrl
                 environment["OPENAI_MODEL"] = settings.providerModel
                 environment["GRAPHIFY_API_TIMEOUT"] = settings.providerTimeout
                 environment["GRAPHIFY_CONCURRENCY"] = settings.providerConcurrency
                 environment["GRAPHIFY_MAX_RETRIES"] = "0"
-                (draftToken ?: PasswordSafe.instance.getPassword(providerCredentials(project, settings.providerUrl)))?.let {
-                    environment["OPENAI_API_KEY"] = it
+                if (operation != "document-queue") {
+                    (draftToken ?: PasswordSafe.instance.getPassword(providerCredentials(project, settings.providerUrl)))?.let {
+                        environment["OPENAI_API_KEY"] = it
+                    }
                 }
             }
             val process = builder.start()

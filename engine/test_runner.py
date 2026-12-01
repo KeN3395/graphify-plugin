@@ -139,7 +139,6 @@ class GraphifyLifecycleTest(unittest.TestCase):
         def incomplete(_documents, **kwargs):
             import sys
             print("[graphify] chunk 1/1 failed: Error code: 401 - ignored-key", file=sys.stderr)
-            kwargs["on_chunk_done"](0, 1, {})
             return {"uncovered_files": [str(doc)], "failed_chunks": 1}
 
         before = (self.out / "graph.json").read_bytes()
@@ -154,7 +153,7 @@ class GraphifyLifecycleTest(unittest.TestCase):
                 patch("graphify.llm.extract_corpus_parallel", side_effect=incomplete):
             result = self.run_operation("update-docs", progress=stages.append)
         self.assertEqual(result["state"], "partial")
-        self.assertEqual(stages, ["documents-provider", "documents-progress:1:1"])
+        self.assertEqual(stages, ["documents-provider"])
         attempt_text = (self.out / "documents-attempt.json").read_text()
         self.assertNotIn("ignored-key", attempt_text)
         self.assertNotIn("/private", attempt_text)
@@ -172,6 +171,49 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual((result["state"], result["indexed"]), ("updated", 1))
         self.assertEqual(json.loads((self.out / "documents-queue.json").read_text())["count"], 0)
         self.assertIn("Guide concept", {node["label"] for node in runner.validate_graph(self.out / "graph.json")["nodes"]})
+
+    def test_documents_resume_from_complete_file_checkpoints(self):
+        import os
+
+        files = [self.root / "src" / f"{name}.md" for name in ("alpha", "beta", "gamma")]
+        for file in files:
+            file.write_text(f"# {file.stem}\n\nSample documentation.\n")
+        self.git("add", "src")
+        self.git("commit", "-qm", "add docs")
+        self.assertEqual(self.run_operation("initialize")["state"], "partial")
+
+        def complete(file):
+            return {"nodes": [{"id": file.stem, "label": file.stem, "source_file": str(file),
+                               "_origin": "semantic"}], "edges": []}
+
+        provider = {"OPENAI_BASE_URL": "https://example.invalid/v1", "OPENAI_MODEL": "fixture",
+                    "OPENAI_API_KEY": "fixture", "GRAPHIFY_CONCURRENCY": "1"}
+        with patch.dict(os.environ, provider), patch.object(runner, "openai_available", return_value=True):
+            def cancel_after_first(stage):
+                if stage == "documents-progress:1:3":
+                    raise runner.Cancelled()
+
+            with patch("graphify.llm.extract_corpus_parallel", side_effect=lambda docs, **_: complete(docs[0])):
+                with self.assertRaises(runner.Cancelled):
+                    self.run_operation("update-docs", progress=cancel_after_first)
+            self.assertEqual(json.loads((self.out / "documents-queue.json").read_text())["count"], 2)
+            self.assertEqual(self.run_operation("document-queue")["documents"], 2)
+
+            calls = []
+            def partial(docs, **_):
+                calls.extend(docs)
+                if docs[0] == files[2]:
+                    return {**complete(docs[0]), "failed_chunks": 1}
+                return complete(docs[0])
+
+            with patch("graphify.llm.extract_corpus_parallel", side_effect=partial):
+                result = self.run_operation("update-docs")
+            self.assertCountEqual(calls, files[1:])
+            self.assertEqual((result["state"], result["indexed"], result["documents"]), ("partial", 2, 1))
+            with patch("graphify.llm.extract_corpus_parallel", side_effect=lambda docs, **_: complete(docs[0])) as call:
+                result = self.run_operation("update-docs")
+                self.assertEqual(call.call_args.args[0], files[2:])
+            self.assertEqual((result["state"], result["indexed"], result["documents"]), ("updated", 1, 0))
 
     def test_index_and_refresh_from_repository_inside_workspace(self):
         nested = self.root

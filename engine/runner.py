@@ -1,6 +1,7 @@
 """Structured Graphify operations for the PhpStorm plugin."""
 import argparse
 from contextlib import redirect_stdout, redirect_stderr
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from importlib.metadata import version
 import hashlib
 from datetime import datetime, timezone
@@ -256,7 +257,47 @@ def openai_available():
     return callable(OpenAI)
 
 
-def extract_documents(root, out, documents, attempt, progress=lambda stage: None):
+SEMANTIC_GROUPS = ("nodes", "edges", "hyperedges")
+
+
+def document_checkpoint(root, out, document, profile):
+    relative = str(document.relative_to(root))
+    name = hashlib.sha256(os.fsencode(relative)).hexdigest() + ".json"
+    with document.open("rb") as contents:
+        digest = hashlib.file_digest(contents, "sha256").hexdigest()
+    return out / "cache" / "document-checkpoints", name, [1, profile, relative, digest]
+
+
+def complete_document(root, document, result):
+    if result.get("failed_chunks") or result.get("uncovered_files") or result.get("_partial_files"):
+        return False
+    return not any(item.get("_partial") for group in SEMANTIC_GROUPS for item in result.get(group, [])) and any(
+        root / (item.get("source_file") or "") == document
+        for group in ("nodes", "hyperedges") for item in result.get(group, [])
+    )
+
+
+def document_profile():
+    return hashlib.sha256(json.dumps([
+        os.environ.get("OPENAI_BASE_URL", ""), os.environ.get("OPENAI_MODEL", ""), "0.9.96"
+    ]).encode()).hexdigest()
+
+
+def read_document_checkpoint(root, document, checkpoint):
+    directory, name, identity = checkpoint
+    file = directory / name
+    if not file.is_file() or file.is_symlink():
+        return None
+    try:
+        saved = json.loads(file.read_text(encoding="utf-8"))
+        if saved.get("identity") == identity and complete_document(root, document, saved["result"]):
+            return saved["result"]
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        pass
+    return None
+
+
+def extract_documents(root, out, documents, attempt, progress=lambda stage: None, checkpointed=lambda file: None):
     if not documents:
         return None
     base = urlsplit(os.environ.get("OPENAI_BASE_URL", ""))
@@ -276,45 +317,79 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                    state="processing")
     write_document_state(out, "documents-attempt.json", attempt)
     progress("documents-provider")
-    completed = 0
+    from graphify.llm import extract_corpus_parallel
 
-    def on_chunk_done(_index, total, _result):
-        nonlocal completed
-        completed += 1
-        progress(f"documents-progress:{completed}:{total}")
-
+    # Separate our complete-file checkpoints from the engine's per-slice cache.
+    profile = document_profile()
     failures = DocumentFailureSummary()
-    try:
-        from graphify.llm import extract_corpus_parallel
+    completed = {}
+    missing = []
+    pending = {}
 
-        with redirect_stderr(failures):
-            result = extract_corpus_parallel(
-                documents, backend="openai", api_key=key, model=model, root=root, cache_root=out,
-                chunk_size=1, token_budget=None, max_retry_depth=0, on_chunk_done=on_chunk_done,
-                max_concurrency=int(os.environ.get("GRAPHIFY_CONCURRENCY", "1")),
-            )
-    except Exception as error:
-        code = getattr(error, "status_code", None)
-        if type(code) is int and 400 <= code <= 599:
-            attempt["http_status"] = code
-        attempt["reason"] = ("provider-timeout" if isinstance(error, TimeoutError)
-                             or type(error).__name__ == "APITimeoutError" else "provider-error")
-        return None
+    def merge(document, details):
+        completed[document] = details
+        checkpointed(document)
+        progress(f"documents-progress:{len(completed)}:{len(documents)}")
 
+    for document in documents:
+        checkpoint = document_checkpoint(root, out, document, profile)
+        saved = read_document_checkpoint(root, document, checkpoint)
+        if saved is not None:
+            merge(document, saved)
+        else:
+            pending[document] = checkpoint
+    attempt["reused"] = len(completed)
+    tokens = {"input_tokens": 0, "output_tokens": 0}
+
+    def extract_one(document):
+        return extract_corpus_parallel(
+            [document], backend="openai", api_key=key, model=model, root=root, cache_root=out,
+            chunk_size=1, token_budget=None, max_retry_depth=0, max_concurrency=1,
+        )
+
+    if pending:
+        workers = min(len(pending), max(1, int(os.environ.get("GRAPHIFY_CONCURRENCY", "1"))))
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            with redirect_stderr(failures):
+                futures = {pool.submit(extract_one, document): document for document in pending}
+                for future in as_completed(futures):
+                    document = futures[future]
+                    try:
+                        result = future.result()
+                    except Exception as error:
+                        code = getattr(error, "status_code", None)
+                        if type(code) is int and 400 <= code <= 599:
+                            attempt["http_status"] = code
+                        attempt["reason"] = ("provider-timeout" if isinstance(error, TimeoutError)
+                                             or type(error).__name__ == "APITimeoutError" else "provider-error")
+                        missing.append(document)
+                        continue
+                    attempt["failed_chunks"] = attempt.get("failed_chunks", 0) + result.get("failed_chunks", 0)
+                    directory, name, identity = pending[document]
+                    if not complete_document(root, document, result) or document_checkpoint(root, out, document, profile)[2] != identity:
+                        missing.append(document)
+                        continue
+                    directory.mkdir(parents=True, exist_ok=True)
+                    write_document_state(directory, name, {"identity": identity, "result": result})
+                    merge(document, result)
+                    for field in tokens:
+                        tokens[field] += result.get(field) or 0
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     attempt["failures"] = failures.counts
-    uncovered = result.get("uncovered_files") or []
-    partial = result.get("_partial_files") or []
-    allowed = set(documents)
-    for name, files in (("uncovered", uncovered), ("partial", partial)):
-        hits = sorted({root / path for path in files} & allowed)
-        attempt[name] = document_paths(root, hits[:2000])
-    attempt["failed_chunks"] = result.get("failed_chunks", 0)
-    if uncovered or partial or attempt["failed_chunks"] or any(
-        item.get("_partial") for group in ("nodes", "edges", "hyperedges") for item in result.get(group, [])
-    ):
-        attempt["reason"] = "incomplete"
+    attempt["uncovered"] = document_paths(root, sorted(missing)[:2000])
+    if missing:
+        attempt.setdefault("reason", "incomplete")
+    if not completed:
         return None
-    return result
+    combined = {group: [] for group in SEMANTIC_GROUPS}
+    for document in documents:
+        if document in completed:
+            details = completed[document]
+            for group in SEMANTIC_GROUPS:
+                combined[group].extend(details.get(group, []))
+    return {**combined, **tokens}, set(completed)
 
 
 def check_knowledge_sources(root, out, scope):
@@ -445,20 +520,29 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         and not Path(f).exists()
     }
     sem = None
+    refreshed = set()
+    remaining = set(documents)
     if attempt is not None:
         attempt["queued"] = len(documents)
         attempt["files"] = document_paths(root, documents[:2000])
         write_document_state(out, "documents-queue.json", queue)
-        sem = extract_documents(root, out, documents, attempt, progress)
-        if sem is not None:
+
+        def checkpointed(document):
+            remaining.discard(document)
+            attempt["processed"] = len(documents) - len(remaining)
+            write_document_state(out, "documents-queue.json", document_queue(root, sorted(remaining), manifest_rows))
+
+        extraction = extract_documents(root, out, documents, attempt, progress, checkpointed)
+        if extraction is not None:
+            sem, refreshed = extraction
             progress("documents-publish")
-    pending = bool(documents and sem is None) or bool(deleted_docs and operation != "update-docs")
+    pending = bool(remaining) or bool(deleted_docs and operation != "update-docs")
     if operation != "update-docs":
         deleted_docs = set()
     if pending:
         (out / "needs_update").touch()
-    if operation == "update-docs" and pending:
-        return {"state": "partial", "documents": len(documents)}
+    if operation == "update-docs" and pending and sem is None:
+        return {"state": "partial", "documents": len(remaining)}
     if not rebuild and operation != "recluster" and not sources and not deleted and not deleted_docs and sem is None and indexed == head:
         write_document_state(out, "documents-queue.json", queue)
         return {"state": "partial" if pending else "current", "documents": len(documents)}
@@ -483,12 +567,12 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
             attempt["reason"] = "graph-validation"
             if not sources and not deleted and not deleted_docs:
                 (out / "needs_update").write_text("1\n")
-                return {"state": "partial", "documents": len(documents)}
+                return {"state": "partial", "documents": len(remaining)}
             pending = True
             sem = None
+            refreshed.clear()
             G = build_merge([ast], graph_path=base, prune_sources=list(deleted_docs),
                             root=root, directed=graph.get("directed", True))
-        refreshed = set(documents) if sem else set()
         replaced = refreshed | set(map(Path, deleted_docs))
         def retain_semantic(item):
             return not _is_ast_tier(item) and root / item.get("source_file", "") not in replaced
@@ -568,7 +652,7 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         if pending:
             (staged / "needs_update").touch()
         write_document_state(staged, "documents-queue.json",
-                             document_queue(root, [] if sem else documents, manifest_rows))
+                             document_queue(root, sorted(remaining), manifest_rows))
         if (out / "graph.json").is_file():
             backup_index(out)
         publish(staged, out)
@@ -578,7 +662,7 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         if attempt is not None:
             attempt["indexed"] = len(refreshed)
             attempt["removed"] = len(deleted_docs)
-        return {"state": "partial" if pending else "updated", "documents": len(documents) if pending else 0,
+        return {"state": "partial" if pending else "updated", "documents": len(remaining),
                 "nodes": len(G), "links": G.number_of_edges(), "layer_warnings": layer_warning}
 
 
@@ -870,15 +954,18 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
             head = git(repo, "rev-parse", "HEAD").decode().strip()
             tracked = {repo / os.fsdecode(f) for f in git(repo, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
             documents, manifest = pending_documents(scan(root, out, paths, scope), tracked, root, out)
-            write_document_state(out, "documents-queue.json", document_queue(root, documents, manifest))
-            return {"state": "ok", "documents": len(documents)}
+            profile = document_profile()
+            remaining = [file for file in documents
+                         if read_document_checkpoint(root, file, document_checkpoint(root, out, file, profile)) is None]
+            write_document_state(out, "documents-queue.json", document_queue(root, remaining, manifest))
+            return {"state": "ok", "documents": len(remaining)}
         if operation == "update-docs":
             attempt = {"started": datetime.now(timezone.utc).isoformat(), "state": "scanning"}
             try:
                 write_document_state(out, "documents-attempt.json", attempt)
                 result = update_index(root, out, operation, scope, paths, keep, attempt, progress)
                 attempt["state"] = result["state"]
-                return {**result, **{key: attempt[key] for key in ("reason", "indexed", "removed", "failed_chunks", "http_status", "missing_provider_fields")
+                return {**result, **{key: attempt[key] for key in ("reason", "indexed", "removed", "failed_chunks", "http_status", "missing_provider_fields", "processed", "reused")
                                      if key in attempt}}
             except Cancelled:
                 attempt["state"] = "cancelled"
@@ -957,6 +1044,8 @@ def main():
                 raise ValueError("index must use a dedicated directory")
             out = destination
             os.environ["GRAPHIFY_OUT"] = str(out)
+            if args.operation == "update-docs":
+                os.environ["GRAPHIFY_NO_INCREMENTAL_CACHE"] = "1"
             data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "index-settings", "setup-project", "skill-update", "nodes", "navigate", "export", "restore") and not sys.stdin.isatty() else None
             if args.operation not in ("check", "test-provider", "provider-models", "index-settings", "skill-release", "skill-update") and version("graphifyy") != "0.9.96":
                 raise ValueError("unsupported Graphify version")

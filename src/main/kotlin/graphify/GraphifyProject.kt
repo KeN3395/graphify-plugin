@@ -351,7 +351,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "updated" -> if (updatingDocuments) "Документов добавлено в индекс: ${result["indexed"]?.asInt ?: 0}."
                         else "Индекс обновлён."
                     "partial" -> listOfNotNull(
-                        "Документы в очереди: ${result["documents"]?.asInt ?: 0}.", documentReason(result),
+                        "Документы в очереди: ${result["documents"]?.asInt ?: 0}.",
+                        result["indexed"]?.asInt?.takeIf { it > 0 }?.let { "Добавлено в индекс: $it." },
+                        documentReason(result),
                     ).joinToString("\n")
                     "busy" -> "Индекс занят другой операцией Graphify."
                     "dirty" -> "Сохраните изменения в Git или дождитесь окончания операции Git."
@@ -579,7 +581,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         "documents-publish" -> "Документы: проверка результата и запись в граф…"
         else -> {
             val counts = stage.removePrefix("documents-progress:").split(':').mapNotNull(String::toIntOrNull)
-            if (counts.size == 2) "Документы: получено результатов ${counts[0]} из ${counts[1]} пакетов…"
+            if (counts.size == 2) "Документы: сохранено файлов ${counts[0]} из ${counts[1]}…"
             else "Документы: обработка…"
         }
     }
@@ -601,7 +603,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         "provider-timeout" -> "Провайдер не ответил вовремя."
         "provider-error" -> result["http_status"]?.asInt?.let { "Провайдер вернул HTTP $it." }
             ?: "Не удалось выполнить запрос к провайдеру."
-        "incomplete" -> "Исполнитель вернул неполные данные. Граф документации не изменился."
+        "incomplete" -> "Файлы без полного результата остались в очереди."
         "graph-validation" -> "Результат отклонён проверкой целостности графа."
         "local-error" -> "Ошибка при подготовке или записи индекса."
         else -> null
@@ -643,11 +645,13 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 appendLine(if (processing) "Передано семантическому исполнителю: $it. Повторно используемые результаты берутся из кеша."
                     else "Найдено для обработки: $it.")
             }
+            attempt["processed"]?.asInt?.let { appendLine("Сохранено полных результатов по файлам: $it.") }
+            attempt["reused"]?.asInt?.takeIf { it > 0 }?.let { appendLine("Восстановлено из предыдущей попытки: $it.") }
             val outcome = when (attempt["state"]?.asString) {
                 "scanning", "processing" -> "Итог запуска ещё не записан."
                 "updated" -> "В индекс добавлено: ${attempt["indexed"]?.asInt ?: 0}. Удалено из индекса: ${attempt["removed"]?.asInt ?: 0}."
                 "current" -> "Обновление документации не требуется."
-                "partial" -> "Результат не записан, документы остались в очереди."
+                "partial" -> "В индекс добавлено: ${attempt["indexed"]?.asInt ?: 0}. Остальные файлы ожидают обработки."
                 "dirty" -> "В области индексации есть незакоммиченные изменения."
                 "code-first", "reindex" -> "Сначала обновите индекс кода."
                 "cancelled" -> "Операция отменена."
