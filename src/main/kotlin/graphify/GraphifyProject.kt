@@ -38,7 +38,7 @@ import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 
 internal enum class IndexAction(val label: String, val operation: String?) {
-    UPDATE("Обновить код", "update-code"),
+    UPDATE("Обновить индекс", "update-code"),
     REBUILD("Переиндексировать", "rebuild"),
     DOCS("Обновить документацию", "update-docs"),
     SETUP("Создать индекс", null),

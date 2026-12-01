@@ -43,7 +43,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             isOpaque = false
             border = JBUI.Borders.empty(2, 2, 4, 2)
         }
-        val primary = JButton("Обновить код").apply {
+        val primary = JButton(IndexAction.UPDATE.label).apply {
             isEnabled = false
             putClientProperty("JButton.buttonType", "default")
             addActionListener { graphify.state.value.action?.let(graphify::runIndexAction) }
@@ -75,7 +75,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                         }
                         item("Экспорт") { showExport(project, graphify) }
                         item("Настроить Graphify") { showGraphifySetup(project, graphify) }
-                        item("Обновить код") { graphify.run("update-code") }
+                        item(IndexAction.UPDATE.label) { graphify.runIndexAction(IndexAction.UPDATE) }
                         item("Обновить документацию") { graphify.run("update-docs") }
                         item("Область индексации") {
                             graphify.run("scope", resultAction = { showScope(project, graphify, it) })
@@ -123,7 +123,9 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             graphify.state.collect {
                 primary.text = it.action?.label ?: IndexAction.UPDATE.label
                 primary.isEnabled = it.action != null && !graphify.busy.value
-                primary.toolTipText = it.status.lineSequence().first()
+                primary.toolTipText = if (it.action == IndexAction.UPDATE)
+                    "Обработать изменённые файлы кода после последнего обновления индекса."
+                else it.status.lineSequence().first()
                 replaceText(status, it.status)
                 replaceText(report, it.report.ifEmpty { "Отчёт отсутствует." })
                 replaceText(log, it.log.ifEmpty { "Журнал отсутствует." })
