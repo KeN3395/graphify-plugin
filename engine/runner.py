@@ -336,6 +336,72 @@ def check_knowledge_sources(root, out, scope):
     return warnings
 
 
+def enrich_graph_html(path, graph, communities, aggregate):
+    """Add source context to the pinned Graphify HTML exporter."""
+    def location(attrs):
+        file = attrs.get("source_file") or ""
+        return file + (f":{attrs['source_location']}" if file and attrs.get("source_location") else "")
+
+    def kind(attrs):
+        if attrs.get("external"):
+            return "Внешний символ"
+        if attrs.get("_callable"):
+            return "Метод" if attrs.get("_callable_class") else "Функция"
+        if attrs.get("file_type") == "document":
+            return "Сущность документа"
+        return "Файл" if attrs.get("label") == Path(attrs.get("source_file") or "").name else "Символ"
+
+    def describe(node):
+        attrs = graph.nodes[node]
+        return {"name": str(attrs.get("label") or node), "source": location(attrs), "kind": kind(attrs)}
+
+    if aggregate:
+        details = {}
+        for cid, members in communities.items():
+            ordered = sorted((node for node in members if node in graph),
+                             key=lambda node: (-graph.degree(node), str(node)))
+            files = list(dict.fromkeys(graph.nodes[node].get("source_file") for node in ordered
+                                       if graph.nodes[node].get("source_file")))
+            details[str(cid)] = {"kind": "Группа узлов", "members": [describe(node) for node in ordered[:8]],
+                                 "files": files, "fileCount": len(files)}
+    else:
+        details = {str(node): describe(node) for node in graph}
+
+    html = path.read_text(encoding="utf-8")
+    payload = json.dumps(details).replace("<", "\\u003c")
+    fixes = {
+        "#info-content { font-size:": "#info-content { max-height: 48vh; overflow-y: auto; font-size:",
+        'placeholder="Search nodes..."': 'placeholder="Название узла или путь файла"',
+        "// Build vis datasets": f"const SOURCE_DETAILS = new Map(Object.entries({payload}));\n// Build vis datasets",
+        "font: n.font, title: n.title,": """font: n.font, title: [n.title, SOURCE_DETAILS.get(String(n.id))?.kind,
+    SOURCE_DETAILS.get(String(n.id))?.source].filter(Boolean).join(' · '),""",
+        "  html += `<div class=\"field\">Degree: ${n.degree}</div>`;": """  const detail = SOURCE_DETAILS.get(String(n.id));
+  if (detail) {
+    html += `<div class="field">Тип узла: ${esc(detail.kind)}</div>`;
+    if (detail.source) html += `<div class="field" style="overflow-wrap:anywhere">Путь: ${esc(detail.source)}</div>`;
+    if (detail.members) {
+      html += '<div class="field"><b>Ключевые узлы группы</b></div>';
+      for (const member of detail.members) {
+        html += `<div class="field" style="overflow-wrap:anywhere"><b>${esc(member.name)}</b> · ${esc(member.kind)}<br>${esc(member.source)}</div>`;
+      }
+    }
+    if (detail.files?.length) {
+      html += `<div class="field"><b>Файлы группы (${esc(detail.fileCount)})</b></div>`;
+      for (const file of detail.files.slice(0, 20)) html += `<div class="field" style="overflow-wrap:anywhere">${esc(file)}</div>`;
+      if (detail.fileCount > 20) html += `<div class="field">Показаны первые 20. Поиск проверяет все пути.</div>`;
+    }
+  }
+  html += `<div class="field">Degree: ${n.degree}</div>`;""",
+        "n.label.toLowerCase().includes(q)": """[n.label, n.source_file, ...(SOURCE_DETAILS.get(String(n.id))?.files || [])]
+    .some(value => value && value.toLowerCase().includes(q))""",
+    }
+    for original, replacement in fixes.items():
+        if original not in html:
+            raise ValueError("unexpected Graphify HTML template")
+        html = html.replace(original, replacement, 1)
+    path.write_text(html, encoding="utf-8")
+
+
 def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progress=lambda stage: None):
     from graphify.analyze import god_nodes, surprising_connections, suggest_questions
     from graphify.build import _is_ast_tier, build_merge
@@ -472,6 +538,7 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
             print("Graphify: HTML будет представлен на уровне сообществ.", flush=True)
         if not to_html(G, communities, str(staged / "graph.html"), community_labels=labels, node_limit=5000):
             raise ValueError("HTML export declined")
+        enrich_graph_html(staged / "graph.html", G, communities, G.number_of_nodes() > 5000)
         if (out / "manifest.json").is_file():
             shutil.copy2(out / "manifest.json", staged / "manifest.json")
         manifest = staged / "manifest.json"
