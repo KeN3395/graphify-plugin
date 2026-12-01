@@ -53,7 +53,11 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
 
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val graphify = project.service<GraphifyProject>()
-        val headline = JBLabel().apply { font = font.deriveFont(Font.BOLD) }
+        val headline = readOnlyText().apply {
+            font = JBLabel().font.deriveFont(Font.BOLD)
+            isOpaque = false
+            border = JBUI.Borders.empty()
+        }
         val metadata = readOnlyText().apply {
             font = headline.font.deriveFont(Font.PLAIN)
             isOpaque = false
@@ -61,8 +65,25 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         }
         val report = readOnlyText().apply { font = headline.font.deriveFont(Font.PLAIN) }
         val log = readOnlyText()
+        val queue = readOnlyText().apply { font = headline.font.deriveFont(Font.PLAIN) }
+        lateinit var queueRefresh: javax.swing.JButton
+        lateinit var queueUpdate: javax.swing.JButton
+        val queuePanel = JPanel(BorderLayout()).apply {
+            add(panel {
+                row {
+                    queueRefresh = button("Проверить очередь") {
+                        graphify.run("document-queue", showResult = false)
+                    }.component
+                    queueUpdate = button("Обновить документацию") {
+                        graphify.run("update-docs")
+                    }.component
+                }
+            }, BorderLayout.NORTH)
+            add(JBScrollPane(queue), BorderLayout.CENTER)
+        }
         val tabs = JBTabbedPane().apply {
             addTab("Отчёт", JBScrollPane(report))
+            addTab("Очередь", queuePanel)
             addTab("Журнал", JBScrollPane(log))
         }
         val setupTitle = JBLabel("Graphify ещё не настроен").apply { font = font.deriveFont(Font.BOLD) }
@@ -109,7 +130,11 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             add(setupScreen, "setup")
             add(setupProgressScreen, "setup-progress")
         }
-        val operationStatus = JBLabel()
+        val operationStatus = readOnlyText().apply {
+            font = headline.font.deriveFont(Font.PLAIN)
+            isOpaque = false
+            border = JBUI.Borders.empty()
+        }
         val progress = AsyncProcessIcon("Graphify").apply {
             suspend()
             isVisible = false
@@ -212,6 +237,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         }
         toolWindow.contentManager.addContent(content)
         scope.launch {
+            var trackingDocuments = false
             combine(graphify.state, graphify.busy, graphify.operationStatus) { snapshot, busy, message ->
                 Triple(snapshot, busy, message)
             }.collect { (snapshot, busy, message) ->
@@ -227,7 +253,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 setupTitle.text = if (snapshot.indexSeen) "Индекс Graphify отсутствует" else "Graphify ещё не настроен"
                 setupButton.isEnabled = !busy
                 headline.isVisible = !setup
-                headline.text = snapshot.status.lineSequence().first()
+                replaceText(headline, snapshot.status.lineSequence().first())
                 replaceText(metadata, snapshot.status.substringAfter('\n', ""))
                 metadata.isVisible = !setup && metadata.text.isNotBlank()
                 val showSpinner = busy && !settingUp
@@ -235,9 +261,16 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                     progress.isVisible = showSpinner
                     if (showSpinner) progress.resume() else progress.suspend()
                 }
-                operationStatus.text = message.lineSequence().firstOrNull().orEmpty()
+                replaceText(operationStatus, message)
                 operationStatus.isVisible = message.isNotBlank()
                 status.isVisible = !settingUp && (!setup || operationStatus.isVisible)
+                queueRefresh.isEnabled = !busy
+                queueUpdate.isEnabled = !busy && snapshot.action in setOf(IndexAction.DOCS, IndexAction.UPDATE) &&
+                    !snapshot.canUpdateCode
+                val processingDocuments = busy && message.startsWith("Документы:")
+                if (processingDocuments && !trackingDocuments) tabs.selectedComponent = queuePanel
+                trackingDocuments = processingDocuments
+                replaceText(queue, snapshot.documentQueue.ifEmpty { "Сведения об очереди пока недоступны." })
                 replaceText(report, snapshot.report.ifEmpty { "Отчёт отсутствует." })
                 replaceText(log, snapshot.log.ifEmpty { "Журнал отсутствует." })
                 toolbar.updateActionsImmediately()

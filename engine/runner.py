@@ -19,8 +19,8 @@ from urllib.parse import urlsplit
 from status import check, git, git_pathspec, visible_changes, working_changes
 
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
-             "needs_update", "graph.json")
-OPERATIONS = ("check", "scope", "save-scope", "index-settings", "setup-project", "skill-release", "skill-update", "update-code", "update-docs",
+             "needs_update", "documents-queue.json", "graph.json")
+OPERATIONS = ("check", "scope", "save-scope", "index-settings", "setup-project", "skill-release", "skill-update", "document-queue", "update-code", "update-docs",
               "test-provider", "provider-models", "backups", "prune-backups", "initialize", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
 
 
@@ -188,28 +188,110 @@ def scan(root, out, paths, scope):
             for path in paths if (root / path).is_dir()]
 
 
-def extract_documents(root, out, documents):
+def write_document_state(out, name, state):
+    with tempfile.TemporaryDirectory(dir=out) as directory:
+        staged = Path(directory) / name
+        staged.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(staged, out / name)
+
+
+def document_paths(root, paths):
+    return [str(path.relative_to(root)) for path in paths if path.is_relative_to(root)]
+
+
+def document_queue(root, documents, manifest):
+    return {
+        "count": len(documents),
+        "files": [{"path": str(path.relative_to(root)),
+                   "changed": bool(manifest.get(str(path), {}).get("semantic_hash"))}
+                  for path in documents[:2000]],
+    }
+
+
+def pending_documents(scans, tracked, root, out):
+    from graphify.detect import classify_manifest_files, load_manifest
+
+    docs = ({Path(f) for item in scans for f in item["files"]["document"]} & tracked) - {root / "AGENTS.md"}
+    manifest = load_manifest(str(out / "manifest.json"), root=root)
+    dirty, _ = classify_manifest_files({"document": sorted(map(str, docs))}, manifest, kind="semantic")
+    return [Path(f) for f in dirty["document"]], manifest
+
+
+class DocumentFailureSummary:
+    """Keep only recognized failure categories from the pinned engine's chunk diagnostics."""
+
+    def __init__(self):
+        self.counts = {}
+
+    def write(self, text):
+        match = re.match(r"\[graphify\] chunk \d+/\d+ failed: ([^\n]*)", text)
+        if match:
+            detail = match[1].lower()
+            code = re.search(r"(?:error code:|http) ([45]\d{2})\b", detail)
+            if code:
+                category = "HTTP " + code[1]
+            elif "timed out" in detail or "timeout" in detail:
+                category = "timeout"
+            else:
+                category = "other"
+            self.counts[category] = self.counts.get(category, 0) + 1
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+def extract_documents(root, out, documents, attempt, progress=lambda stage: None):
     if not documents:
         return None
     base = urlsplit(os.environ.get("OPENAI_BASE_URL", ""))
     key = os.environ.get("OPENAI_API_KEY")
     model = os.environ.get("OPENAI_MODEL")
     if base.scheme != "https" or not base.hostname or not key or not model:
-        print("Graphify: Qwen не настроен, документы останутся в очереди.", file=sys.stderr)
+        attempt["reason"] = "provider-not-configured"
         return None
-    from graphify.llm import extract_corpus_parallel
-    print(f"Graphify: корпоративный Qwen, документов в обработке: {len(documents)}.", flush=True)
+    # Only publish the origin. An endpoint path, user info or query may contain credentials.
+    attempt.update(destination=f"{base.scheme}://{base.netloc.rsplit('@', 1)[-1]}", model=model if model != key else "",
+                   state="processing")
+    write_document_state(out, "documents-attempt.json", attempt)
+    progress("documents-provider")
+    completed = 0
+
+    def on_chunk_done(_index, total, _result):
+        nonlocal completed
+        completed += 1
+        progress(f"documents-progress:{completed}:{total}")
+
+    failures = DocumentFailureSummary()
     try:
-        result = extract_corpus_parallel(
-            documents, backend="openai", api_key=key, model=model, root=root, cache_root=out,
-            chunk_size=1, token_budget=None, max_retry_depth=0,
-            max_concurrency=int(os.environ.get("GRAPHIFY_CONCURRENCY", "1")),
-        )
-    except Exception:
+        from graphify.llm import extract_corpus_parallel
+
+        with redirect_stderr(failures):
+            result = extract_corpus_parallel(
+                documents, backend="openai", api_key=key, model=model, root=root, cache_root=out,
+                chunk_size=1, token_budget=None, max_retry_depth=0, on_chunk_done=on_chunk_done,
+                max_concurrency=int(os.environ.get("GRAPHIFY_CONCURRENCY", "1")),
+            )
+    except Exception as error:
+        code = getattr(error, "status_code", None)
+        if type(code) is int and 400 <= code <= 599:
+            attempt["http_status"] = code
+        attempt["reason"] = ("provider-timeout" if isinstance(error, TimeoutError)
+                             or type(error).__name__ == "APITimeoutError" else "provider-error")
         return None
-    if result.get("uncovered_files") or result.get("_partial_files") or any(
+
+    attempt["failures"] = failures.counts
+    uncovered = result.get("uncovered_files") or []
+    partial = result.get("_partial_files") or []
+    allowed = set(documents)
+    for name, files in (("uncovered", uncovered), ("partial", partial)):
+        hits = sorted({root / path for path in files} & allowed)
+        attempt[name] = document_paths(root, hits[:2000])
+    attempt["failed_chunks"] = result.get("failed_chunks", 0)
+    if uncovered or partial or attempt["failed_chunks"] or any(
         item.get("_partial") for group in ("nodes", "edges", "hyperedges") for item in result.get(group, [])
     ):
+        attempt["reason"] = "incomplete"
         return None
     return result
 
@@ -233,11 +315,11 @@ def check_knowledge_sources(root, out, scope):
     return warnings
 
 
-def update_index(root, out, operation, scope, paths, keep=5):
+def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progress=lambda stage: None):
     from graphify.analyze import god_nodes, surprising_connections, suggest_questions
     from graphify.build import _is_ast_tier, build_merge
     from graphify.cluster import cluster, remap_communities_to_previous, score_all
-    from graphify.detect import classify_manifest_files, load_manifest, save_manifest
+    from graphify.detect import save_manifest
     from graphify.export import to_html, to_json
     from graphify.report import generate
 
@@ -261,10 +343,8 @@ def update_index(root, out, operation, scope, paths, keep=5):
     scans = scan(root, out, paths, scope)
     tracked = {root / os.fsdecode(f) for f in git(root, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
     eligible = {Path(f) for item in scans for f in item["files"]["code"]} & tracked
-    docs = ({Path(f) for item in scans for f in item["files"]["document"]} & tracked) - {root / "AGENTS.md"}
-    manifest_rows = load_manifest(str(out / "manifest.json"), root=root)
-    dirty, _ = classify_manifest_files({"document": sorted(map(str, docs))}, manifest_rows, kind="semantic")
-    documents = [Path(f) for f in dirty["document"]]
+    documents, manifest_rows = pending_documents(scans, tracked, root, out)
+    queue = document_queue(root, documents, manifest_rows)
     changed_paths = set()
     if operation == "update-code" and indexed != head:
         changed_paths = {root / os.fsdecode(f) for f in git(
@@ -278,7 +358,14 @@ def update_index(root, out, operation, scope, paths, keep=5):
         and any(Path(f).is_relative_to(root / path) for path in paths)
         and not Path(f).exists()
     }
-    sem = extract_documents(root, out, documents) if operation == "update-docs" else None
+    sem = None
+    if attempt is not None:
+        attempt["queued"] = len(documents)
+        attempt["files"] = document_paths(root, documents[:2000])
+        write_document_state(out, "documents-queue.json", queue)
+        sem = extract_documents(root, out, documents, attempt, progress)
+        if sem is not None:
+            progress("documents-publish")
     pending = bool(documents and sem is None) or bool(deleted_docs and operation != "update-docs")
     if operation != "update-docs":
         deleted_docs = set()
@@ -287,6 +374,7 @@ def update_index(root, out, operation, scope, paths, keep=5):
     if operation == "update-docs" and pending:
         return {"state": "partial", "documents": len(documents)}
     if not rebuild and operation != "recluster" and not sources and not deleted and not deleted_docs and sem is None and indexed == head:
+        write_document_state(out, "documents-queue.json", queue)
         return {"state": "partial" if pending else "current", "documents": len(documents)}
     from graphify.extract import extract
     ast = extract(sources, cache_root=out, root=root, parallel=False) if sources else {"nodes": [], "edges": []}
@@ -304,7 +392,7 @@ def update_index(root, out, operation, scope, paths, keep=5):
         G = build_merge([ast] + ([sem] if sem else []), graph_path=base,
                         prune_sources=list(deleted_docs), root=root, directed=graph.get("directed", True))
         if sem and G.graph.get("_unverified_semantic_shrink"):
-            print("Graphify: результат Qwen сократил семантический слой, документы оставлены в очереди.", file=sys.stderr)
+            attempt["reason"] = "graph-validation"
             if not sources and not deleted and not deleted_docs:
                 (out / "needs_update").write_text("1\n")
                 return {"state": "partial", "documents": len(documents)}
@@ -348,7 +436,7 @@ def update_index(root, out, operation, scope, paths, keep=5):
         )
         pending_note = "\n\nAST extraction ran locally."
         if sem:
-            pending_note += f" Corporate Qwen refreshed {len(refreshed)} documents."
+            pending_note += f" The configured provider refreshed {len(refreshed)} documents."
         if pending:
             pending_note += " Semantic refresh is pending."
         if layer_warning:
@@ -374,7 +462,7 @@ def update_index(root, out, operation, scope, paths, keep=5):
             from graphify.cli import _stamped_manifest_files
             found = _stamped_manifest_files({"document": list(map(str, refreshed))}, sem, root)
             if set(found["document"]) != set(map(str, refreshed)):
-                raise ValueError("Qwen result did not cover every document")
+                raise ValueError("Semantic result did not cover every document")
             save_manifest(found, manifest_path=str(manifest), root=root, kind="semantic")
         if deleted_docs:
             rows = json.loads(manifest.read_text())
@@ -389,12 +477,17 @@ def update_index(root, out, operation, scope, paths, keep=5):
             return {"state": "dirty"}
         if pending:
             (staged / "needs_update").touch()
+        write_document_state(staged, "documents-queue.json",
+                             document_queue(root, [] if sem else documents, manifest_rows))
         if (out / "graph.json").is_file():
             backup_index(out)
         publish(staged, out)
         prune_backups(out, keep)
         if rebuild:
             (out / ".scope_changed").unlink(missing_ok=True)
+        if attempt is not None:
+            attempt["indexed"] = len(refreshed)
+            attempt["removed"] = len(deleted_docs)
         return {"state": "partial" if pending else "updated", "documents": len(documents) if pending else 0,
                 "nodes": len(G), "links": G.number_of_edges(), "layer_warnings": layer_warning}
 
@@ -602,7 +695,7 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
         if operation == "backups":
             return {"state": "ok", "backups": []}
         if operation in ("scope", "nodes", "navigate", "export", "mcp", "remove", "restore",
-                         "update-code", "update-docs", "recluster"):
+                         "document-queue", "update-code", "update-docs", "recluster"):
             return {"state": "missing"}
     if operation in ("test-provider", "provider-models"):
         from provider import provider_operation
@@ -670,6 +763,31 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
             files = {f for item in scans for names in item["files"].values() for f in names}
             return {"state": "ok", "include_roots": paths, "exclude": scope.get("exclude", []),
                     "count": len(files), "preview": sorted(str(Path(f).relative_to(root)) for f in files)[:200]}
+        if operation == "document-queue":
+            if not (out / "graph.json").is_file():
+                return {"state": "missing"}
+            head = git(root, "rev-parse", "HEAD").decode().strip()
+            tracked = {root / os.fsdecode(f) for f in git(root, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
+            documents, manifest = pending_documents(scan(root, out, paths, scope), tracked, root, out)
+            write_document_state(out, "documents-queue.json", document_queue(root, documents, manifest))
+            return {"state": "ok", "documents": len(documents)}
+        if operation == "update-docs":
+            attempt = {"started": datetime.now(timezone.utc).isoformat(), "state": "scanning"}
+            try:
+                write_document_state(out, "documents-attempt.json", attempt)
+                result = update_index(root, out, operation, scope, paths, keep, attempt, progress)
+                attempt["state"] = result["state"]
+                return {**result, **{key: attempt[key] for key in ("reason", "indexed", "removed", "failed_chunks", "http_status")
+                                     if key in attempt}}
+            except Cancelled:
+                attempt["state"] = "cancelled"
+                raise
+            except Exception:
+                attempt.update(state="failed", reason="local-error")
+                raise
+            finally:
+                attempt["finished"] = datetime.now(timezone.utc).isoformat()
+                write_document_state(out, "documents-attempt.json", attempt)
         return update_index(root, out, operation, scope, paths, keep)
 
 
@@ -687,7 +805,7 @@ def log_operation(out, operation, result):
         fd = os.open(out / "ide-update.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             fields = {"time": datetime.now(timezone.utc).isoformat(), "operation": operation}
-            fields.update({key: result[key] for key in ("state", "error", "documents", "layer_warnings")
+            fields.update({key: result[key] for key in ("state", "error", "documents", "layer_warnings", "reason", "indexed", "removed", "failed_chunks", "http_status")
                            if key in result})
             handle.write(json.dumps(fields) + "\n")
     except OSError:

@@ -56,6 +56,7 @@ internal data class GraphifySnapshot(
     val indexMissing: Boolean = false,
     val indexSeen: Boolean = false,
     val action: IndexAction? = null,
+    val documentQueue: String = "",
 )
 
 @Service(Service.Level.PROJECT)
@@ -301,15 +302,31 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         val out = settings.indexPath(root) ?: return
         val config = settings.state
         operationRunning.value = true
-        operationText.value = "Graphify выполняет операцию…"
+        val updatingDocuments = operation == "update-docs"
+        operationText.value = when (operation) {
+            "update-docs", "document-queue" -> "Документы: поиск файлов в области индексации…"
+            else -> "Graphify выполняет операцию…"
+        }
         operationJob = scope.launch(Dispatchers.EDT) {
             try {
                 credentialJob?.join()
-                val result = GraphifyRunner.execute(project, root, out, config, operation, data)
+                val currentJob = kotlin.coroutines.coroutineContext[Job]
+                val progressCallback: ((String) -> Unit)? = if (updatingDocuments) { stage ->
+                    scope.launch(Dispatchers.EDT) {
+                        if (operationJob == currentJob && operationRunning.value) {
+                            operationText.value = documentProgress(stage)
+                            if (stage == "documents-provider") refreshNow()
+                        }
+                    }
+                } else null
+                val result = GraphifyRunner.execute(project, root, out, config, operation, data, onProgress = progressCallback)
                 val state = result["state"].asString
                 val message = when (state) {
-                    "updated" -> "Индекс обновлён."
-                    "partial" -> "Документы в очереди: ${result["documents"]?.asInt ?: 0}.\nПроверьте профиль провайдера."
+                    "updated" -> if (updatingDocuments) "Документов добавлено в индекс: ${result["indexed"]?.asInt ?: 0}."
+                        else "Индекс обновлён."
+                    "partial" -> listOfNotNull(
+                        "Документы в очереди: ${result["documents"]?.asInt ?: 0}.", documentReason(result),
+                    ).joinToString("\n")
                     "busy" -> "Индекс занят другой операцией Graphify."
                     "dirty" -> "Сохраните изменения в Git или дождитесь окончания операции Git."
                     "missing" -> "Индекс отсутствует. Выполните полный реиндекс."
@@ -323,7 +340,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                         "svg-dependency" -> "Для экспорта SVG установите matplotlib в Python исполнителя."
                         else -> "Операция завершилась ошибкой. ${reason.orEmpty()}"
                     }
-                    "ok" -> result["engine"]?.asString?.let { "Graphify $it доступен." } ?: "Операция выполнена."
+                    "ok" -> if (operation == "document-queue") "Очередь документов проверена."
+                        else result["engine"]?.asString?.let { "Graphify $it доступен." } ?: "Операция выполнена."
                     else -> "Операция завершена."
                 }
                 if (state in setOf("updated", "partial") && operation in setOf("initialize", "rebuild")) {
@@ -335,7 +353,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     operationJob = null
                     resultAction(result)
                 }
-                else if (showResult) Messages.showInfoMessage(project, message, "Graphify")
+                else if (showResult && !updatingDocuments) Messages.showInfoMessage(project, message, "Graphify")
             } catch (error: CancellationException) {
                 operationText.value = "Операция отменена."
                 throw error
@@ -493,7 +511,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 val details = listOfNotNull(
                     summary,
                     commit?.let { "Индекс: ${it.take(9)} · узлов: ${result["nodes"].asInt} · связей: ${result["links"].asInt}" },
-                    "Документация ожидает обновления.".takeIf { pending },
+                    "Документация ожидает обновления. Подробности во вкладке «Очередь».".takeIf { pending },
                 ).joinToString("\n")
                 val key = "$state:${result["head"]}:$commit:$pending".takeIf { state == "stale" || state == "reindex" }
                 val canUpdate = state == "stale" && result["scoped_commit_changes"]?.asBoolean == true
@@ -503,7 +521,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     state == "stale" && pending -> IndexAction.DOCS
                     else -> null
                 }
-                GraphifySnapshot(details, report, log, key, canUpdate, indexSeen = graphExists, action = action)
+                GraphifySnapshot(details, report, log, key, canUpdate, indexSeen = graphExists, action = action,
+                    documentQueue = runCatching { renderDocumentQueue(out, pending, state) }
+                        .getOrDefault("Не удалось прочитать очередь. Нажмите «Проверить очередь»."))
             } finally {
                 if (process.isAlive) process.destroyForcibly()
             }
@@ -511,6 +531,110 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             throw error
         } catch (_: Exception) {
             GraphifySnapshot("Проверка индекса завершилась ошибкой.", report, log, indexSeen = graphExists)
+        }
+    }
+
+    private fun documentProgress(stage: String): String = when (stage) {
+        "documents-provider" -> "Документы: обработка на настроенном провайдере…"
+        "documents-publish" -> "Документы: проверка результата и запись в граф…"
+        else -> {
+            val counts = stage.removePrefix("documents-progress:").split(':').mapNotNull(String::toIntOrNull)
+            if (counts.size == 2) "Документы: получено результатов ${counts[0]} из ${counts[1]} пакетов…"
+            else "Документы: обработка…"
+        }
+    }
+
+    private fun documentReason(result: JsonObject): String? = when (result["reason"]?.asString) {
+        "provider-not-configured" -> "Запросы не отправлялись. Укажите URL, модель и ключ в настройках Graphify."
+        "provider-timeout" -> "Провайдер не ответил вовремя."
+        "provider-error" -> result["http_status"]?.asInt?.let { "Провайдер вернул HTTP $it." }
+            ?: "Не удалось выполнить запрос к провайдеру."
+        "incomplete" -> "Исполнитель вернул неполные данные. Граф документации не изменился."
+        "graph-validation" -> "Результат отклонён проверкой целостности графа."
+        "local-error" -> "Ошибка при подготовке или записи индекса."
+        else -> null
+    }
+
+    private fun renderDocumentQueue(out: Path, pending: Boolean, indexState: String): String = buildString {
+        fun read(name: String): JsonObject? = runCatching {
+            val file = out.resolve(name)
+            if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 8_000_000) return@runCatching null
+            Files.newBufferedReader(file).use { JsonParser.parseReader(it).asJsonObject }
+        }.getOrNull()
+        val queue = read("documents-queue.json")
+        val attempt = read("documents-attempt.json")
+        appendLine("Очередь содержит новые или изменённые документы в области индексации. Провайдер извлекает из них сущности и связи для графа.")
+        if (indexState in setOf("dirty", "reindex", "stale") && !pending)
+            appendLine("Обновите индекс кода или пересчитайте очередь, чтобы учесть последние изменения.")
+        val files = queue?.getAsJsonArray("files")
+        val count = queue?.get("count")?.asInt
+        when {
+            count == null && pending -> appendLine("Список ещё не сохранён. Нажмите «Проверить очередь».")
+            count == null || count == 0 -> appendLine("Документов к обработке нет.")
+            else -> appendLine("Документов в очереди: $count.")
+        }
+        appendLine()
+        if (attempt == null) {
+            appendLine("Подробности предыдущих запусков отсутствуют.")
+        } else {
+            val finished = attempt["finished"]?.asString
+            val time = finished ?: attempt["started"]?.asString.orEmpty()
+            val localTime = runCatching {
+                java.time.OffsetDateTime.parse(time).atZoneSameInstant(java.time.ZoneId.systemDefault())
+                    .format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss z"))
+            }.getOrDefault(time)
+            appendLine("Последний запуск: $localTime")
+            attempt["destination"]?.asString?.let { appendLine("Провайдер: $it") }
+            attempt["model"]?.asString?.let { appendLine("Модель: $it") }
+            val processing = attempt.has("destination")
+            attempt["queued"]?.asInt?.let {
+                appendLine(if (processing) "Передано семантическому исполнителю: $it. Повторно используемые результаты берутся из кеша."
+                    else "Найдено для обработки: $it.")
+            }
+            val outcome = when (attempt["state"]?.asString) {
+                "scanning", "processing" -> "Итог запуска ещё не записан."
+                "updated" -> "В индекс добавлено: ${attempt["indexed"]?.asInt ?: 0}. Удалено из индекса: ${attempt["removed"]?.asInt ?: 0}."
+                "current" -> "Обновление документации не требуется."
+                "partial" -> "Результат не записан, документы остались в очереди."
+                "dirty" -> "В области индексации есть незакоммиченные изменения."
+                "code-first", "reindex" -> "Сначала обновите индекс кода."
+                "cancelled" -> "Операция отменена."
+                else -> "Обновление не завершено."
+            }
+            appendLine(outcome)
+            documentReason(attempt)?.let { appendLine(it) }
+            attempt["failed_chunks"]?.asInt?.takeIf { it > 0 }?.let { appendLine("Пакетов с ошибкой: $it.") }
+            for ((category, total) in attempt.getAsJsonObject("failures")?.entrySet().orEmpty()) {
+                val label = when (category) {
+                    "timeout" -> "Тайм-аут"
+                    "other" -> "Другая ошибка провайдера"
+                    else -> category
+                }
+                appendLine("  $label: ${total.asInt}")
+            }
+            for ((name, label) in listOf(
+                "uncovered" to "Файлы без результата",
+                "partial" to "Файлы с неполным результатом",
+                "files" to if (processing) "Файлы, переданные исполнителю" else "Файлы, найденные для обработки",
+            )) {
+                val entries = attempt.getAsJsonArray(name)
+                if (entries != null && !entries.isEmpty) {
+                    appendLine("$label:")
+                    for (entry in entries) appendLine("  ${entry.asString}")
+                    if (name == "files" && (attempt["queued"]?.asInt ?: 0) > entries.size())
+                        appendLine("В списке показаны первые ${entries.size()} файлов.")
+                }
+            }
+        }
+        if (files != null && !files.isEmpty) {
+            appendLine()
+            appendLine("Файлы в очереди:")
+            for (file in files) {
+                val row = file.asJsonObject
+                val reason = if (row["changed"].asBoolean) "изменён" else "ещё не индексировался"
+                appendLine("  ${row["path"].asString} · $reason")
+            }
+            if (count != null && count > files.size()) appendLine("В списке показаны первые ${files.size()} файлов.")
         }
     }
 

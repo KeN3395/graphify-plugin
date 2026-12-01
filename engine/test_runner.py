@@ -65,9 +65,15 @@ class RunnerTest(unittest.TestCase):
             with patch.dict(os.environ, env), patch.dict(sys.modules, {"graphify": graphify, "graphify.llm": llm}):
                 from unittest.mock import Mock
                 llm.extract_corpus_parallel = Mock(side_effect=TimeoutError("test-key"))
-                self.assertIsNone(runner.extract_documents(root, root, [fixture]))
+                details = {}
+                self.assertIsNone(runner.extract_documents(root, root, [fixture], details))
+                self.assertEqual(details["reason"], "provider-timeout")
+                self.assertNotIn("test-key", str(details))
                 llm.extract_corpus_parallel = Mock(return_value={"uncovered_files": [str(fixture)]})
-                self.assertIsNone(runner.extract_documents(root, root, [fixture]))
+                details = {}
+                self.assertIsNone(runner.extract_documents(root, root, [fixture], details))
+                self.assertEqual(details["reason"], "incomplete")
+                self.assertEqual(details["uncovered"], ["fixture.md"])
 
     def test_enrichment_manifest_mismatch_is_detected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -107,6 +113,56 @@ class GraphifyLifecycleTest(unittest.TestCase):
 
     def run_operation(self, operation, data=None, **kwargs):
         return runner.execute(self.root, self.out, operation, data, **kwargs)
+
+    def test_document_queue_and_attempt_keep_paths_and_safe_diagnostics(self):
+        import os
+
+        doc = self.root / "src" / "guide.md"
+        doc.write_text("# Guide\n\nExample project instructions.\n")
+        self.git("add", "src")
+        self.git("commit", "-qm", "add guide")
+        self.assertEqual(self.run_operation("initialize")["state"], "partial")
+        (self.out / "documents-queue.json").unlink()
+        self.assertEqual(self.run_operation("document-queue")["documents"], 1)
+        queue = json.loads((self.out / "documents-queue.json").read_text())
+        self.assertEqual(queue["files"], [{"path": "src/guide.md", "changed": False}])
+
+        with patch.dict(os.environ, {"OPENAI_BASE_URL": "", "OPENAI_MODEL": "", "OPENAI_API_KEY": ""}):
+            self.assertEqual(self.run_operation("update-docs")["reason"], "provider-not-configured")
+        attempt = json.loads((self.out / "documents-attempt.json").read_text())
+        self.assertEqual(attempt["files"], ["src/guide.md"])
+        self.assertNotIn("destination", attempt)
+
+        def incomplete(_documents, **kwargs):
+            import sys
+            print("[graphify] chunk 1/1 failed: Error code: 401 - ignored-key", file=sys.stderr)
+            kwargs["on_chunk_done"](0, 1, {})
+            return {"uncovered_files": [str(doc)], "failed_chunks": 1}
+
+        before = (self.out / "graph.json").read_bytes()
+        stages = []
+        provider = {"OPENAI_BASE_URL": "https://example.invalid/private?token=ignored-key",
+                    "OPENAI_MODEL": "example", "OPENAI_API_KEY": "ignored-key"}
+        with patch.dict(os.environ, provider), patch("graphify.llm.extract_corpus_parallel", side_effect=incomplete):
+            result = self.run_operation("update-docs", progress=stages.append)
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual(stages, ["documents-provider", "documents-progress:1:1"])
+        attempt_text = (self.out / "documents-attempt.json").read_text()
+        self.assertNotIn("ignored-key", attempt_text)
+        self.assertNotIn("/private", attempt_text)
+        attempt = json.loads(attempt_text)
+        self.assertEqual(attempt["destination"], "https://example.invalid")
+        self.assertEqual(attempt["uncovered"], ["src/guide.md"])
+        self.assertEqual(attempt["failures"], {"HTTP 401": 1})
+        self.assertEqual((self.out / "graph.json").read_bytes(), before)
+
+        complete = {"nodes": [{"id": "guide_concept", "label": "Guide concept",
+                               "source_file": "src/guide.md", "_origin": "semantic"}], "edges": []}
+        with patch.dict(os.environ, provider), patch("graphify.llm.extract_corpus_parallel", return_value=complete):
+            result = self.run_operation("update-docs")
+        self.assertEqual((result["state"], result["indexed"]), ("updated", 1))
+        self.assertEqual(json.loads((self.out / "documents-queue.json").read_text())["count"], 0)
+        self.assertIn("Guide concept", {node["label"] for node in runner.validate_graph(self.out / "graph.json")["nodes"]})
 
     def test_initialize_only_on_request_and_ignore_the_index(self):
         destination = self.root / ".agents" / "custom-index"
