@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "graphify"
-version = "0.5.6"
+version = "0.5.7"
 
 repositories {
     mavenCentral()
@@ -21,6 +21,7 @@ dependencies {
             local(providers.gradleProperty("phpStormPath").orElse("/Applications/PhpStorm.app"))
         }
         bundledPlugin("Git4Idea")
+        bundledPlugin("com.intellij.modules.jcef")
     }
 }
 

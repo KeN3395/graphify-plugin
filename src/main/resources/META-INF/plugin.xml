@@ -11,17 +11,17 @@
         </ul>
     ]]></description>
     <change-notes><![CDATA[
-        <h3>0.5.6</h3>
+        <h3>0.5.7</h3>
         <ul>
-            <li>Во вкладке «Очередь» видны ожидающие документы, провайдер и модель, ход обработки и итог последнего запуска.</li>
-            <li>Ошибки запросов и файлы без результата показаны отдельно. Очередь можно пересчитать без запросов к провайдеру.</li>
-            <li>Верхний статус и сообщения об операциях можно выделить и скопировать.</li>
+            <li>Интерактивная схема открывается в отдельной вкладке окна Graphify внутри PhpStorm.</li>
+            <li>Из вкладки можно перезагрузить схему или открыть её во внешнем браузере.</li>
         </ul>
     ]]></change-notes>
     <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.jcef</depends>
     <depends optional="true" config-file="graphify-git.xml">Git4Idea</depends>
     <extensions defaultExtensionNs="com.intellij">
-        <toolWindow id="Graphify" anchor="right" icon="/icons/graphify.svg" factoryClass="graphify.GraphifyWindow"/>
+        <toolWindow id="Graphify" anchor="right" canCloseContents="true" icon="/icons/graphify.svg" factoryClass="graphify.GraphifyWindow"/>
         <iconMapper mappingFile="GraphifyIconMappings.json"/>
         <postStartupActivity implementation="graphify.GraphifyStartup"/>
         <projectConfigurable parentId="tools" id="graphify.localindex.settings" displayName="Graphify"

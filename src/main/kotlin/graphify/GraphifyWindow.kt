@@ -3,6 +3,9 @@ package graphify
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.intellij.icons.AllIcons
+import com.intellij.ide.BrowserUtil
+import com.intellij.ui.jcef.JBCefApp
+import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
@@ -47,6 +50,7 @@ import javax.swing.BoxLayout
 import javax.swing.ListSelectionModel
 import javax.swing.JPanel
 import javax.swing.JProgressBar
+import java.nio.file.Path
 
 internal class GraphifyWindow : ToolWindowFactory, DumbAware {
     override suspend fun isApplicableAsync(project: Project) = isGraphifyProject(project)
@@ -197,14 +201,47 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             }
             item("Отменить текущую операцию") { graphify.cancelOperation() }
         }
-        val openGraph = object : DumbAwareAction("Открыть граф", null, AllIcons.Ide.External_link_arrow) {
+        var loadEmbeddedGraph: ((Path) -> Unit)? = null
+        fun showGraph(file: Path) {
+            if (!JBCefApp.isSupported()) {
+                BrowserUtil.browse(file.toUri())
+                return
+            }
+            if (loadEmbeddedGraph == null) {
+                val browser = JBCefBrowser()
+                val browserPanel = JPanel(BorderLayout()).apply {
+                    add(panel {
+                        row {
+                            button("Перезагрузить граф") {
+                                graphify.withGraphFile { browser.loadURL(it.toUri().toASCIIString()) }
+                            }
+                            button("Открыть в браузере") { graphify.withGraphFile { BrowserUtil.browse(it.toUri()) } }
+                        }
+                    }, BorderLayout.NORTH)
+                    add(browser.component, BorderLayout.CENTER)
+                }
+                val graphTab = ContentFactory.getInstance().createContent(browserPanel, "Граф", false)
+                graphTab.isCloseable = true
+                graphTab.setDisposer {
+                    loadEmbeddedGraph = null
+                    Disposer.dispose(browser)
+                }
+                toolWindow.contentManager.addContent(graphTab)
+                loadEmbeddedGraph = { path ->
+                    browser.loadURL(path.toUri().toASCIIString())
+                    toolWindow.contentManager.setSelectedContent(graphTab)
+                }
+            }
+            loadEmbeddedGraph?.invoke(file)
+        }
+        val openGraph = object : DumbAwareAction("Открыть граф", "Показать интерактивную схему в Graphify", AllIcons.Actions.Preview) {
             override fun getActionUpdateThread() = ActionUpdateThread.EDT
             override fun update(event: AnActionEvent) {
                 val snapshot = graphify.state.value
                 event.presentation.isVisible = snapshot.action != IndexAction.SETUP
                 event.presentation.isEnabled = snapshot.indexSeen
             }
-            override fun actionPerformed(event: AnActionEvent) = graphify.openGraph()
+            override fun actionPerformed(event: AnActionEvent) = graphify.withGraphFile(::showGraph)
         }
         val toolbar = ActionManager.getInstance().createActionToolbar(
             "Graphify.ToolWindow", DefaultActionGroup(primary, openGraph, more), true
@@ -230,7 +267,8 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         }
         toolbar.targetComponent = panel
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
-        val content = ContentFactory.getInstance().createContent(panel, "", false)
+        val content = ContentFactory.getInstance().createContent(panel, "Индекс", false)
+        content.isCloseable = false
         content.setDisposer {
             scope.cancel()
             Disposer.dispose(progress)

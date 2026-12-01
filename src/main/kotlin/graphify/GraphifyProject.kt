@@ -5,7 +5,6 @@ import com.google.gson.JsonObject
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.openapi.ui.Messages
 import kotlinx.coroutines.Job
-import com.intellij.ide.BrowserUtil
 import com.intellij.ide.lightEdit.LightEdit
 import com.intellij.ide.impl.isTrusted
 import com.intellij.notification.Notification
@@ -672,14 +671,17 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         }
     }
 
-    fun openGraph() {
+    fun withGraphFile(open: (Path) -> Unit) {
         if (!project.isTrusted()) return
         val base = project.basePath ?: return
         val root = Path.of(base)
         val file = project.service<GraphifySettings>().indexPath(root)?.resolve("graph.html") ?: return
         scope.launch {
             val available = withContext(Dispatchers.IO) { Files.isRegularFile(file) && isInsideProject(root, file) }
-            if (available) withContext(Dispatchers.EDT) { BrowserUtil.browse(file.toUri()) }
+            withContext(Dispatchers.EDT) {
+                if (available) open(file)
+                else Messages.showInfoMessage(project, "HTML-граф не найден. Сначала создайте или обновите индекс.", "Graphify")
+            }
         }
     }
 }
