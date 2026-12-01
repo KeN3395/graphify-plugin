@@ -8,6 +8,9 @@ import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.ui.components.JBCheckBox
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
+import com.intellij.ui.dsl.builder.Align
 import com.intellij.ui.dsl.builder.panel
 
 internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
@@ -119,6 +122,29 @@ internal fun offerAstExclusions(project: Project, result: com.google.gson.JsonOb
         Messages.showErrorDialog(project, astFailureMessage(result), "Graphify")
         return false
     }
-    return Messages.showYesNoDialog(project, astFailureMessage(result), "Graphify",
-        "Исключить указанные файлы и повторить", "Закрыть", Messages.getErrorIcon()) == Messages.YES
+    val count = result["failed_count"]?.asInt ?: files.size()
+    val paths = JBTextArea(files.joinToString("\n") { it.asString }, minOf(files.size(), 8), 48).apply {
+        isEditable = false
+        lineWrap = true
+        wrapStyleWord = true
+        caretPosition = 0
+    }
+    val dialog = object : DialogWrapper(project) {
+        init {
+            title = "Не удалось построить индекс Graphify"
+            setOKButtonText("Исключить и повторить")
+            setCancelButtonText("Закрыть")
+            init()
+        }
+
+        override fun createCenterPanel() = panel {
+            row { label("Graphify не смог разобрать файлов: $count.") }
+            row { cell(JBScrollPane(paths)).align(Align.FILL).resizableColumn() }.resizableRow()
+            if (count > files.size()) row { comment("Показаны первые ${files.size()} файлов.") }
+            row { comment("Кнопка добавит перечисленные файлы в исключения.") }
+        }
+
+        override fun getPreferredFocusedComponent() = paths
+    }
+    return dialog.showAndGet()
 }

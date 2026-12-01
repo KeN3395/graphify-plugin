@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "graphify"
-version = "0.5.14"
+version = "0.5.15"
 
 repositories {
     mavenCentral()
