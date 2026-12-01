@@ -11,6 +11,7 @@ import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.dsl.builder.panel
 
 internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
+    if (!isGraphifyProject(project)) return
     val settings = project.service<GraphifySettings>()
     val fields = GraphifyIndexFields(project, graphify, settings.indexDirectory, initialRoots = ".")
     fields.writeAutomatically.isSelected = settings.syncAgentRules || !settings.state.indexUsedBefore

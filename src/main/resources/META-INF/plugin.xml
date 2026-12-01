@@ -1,8 +1,23 @@
-<idea-plugin>
+<idea-plugin url="https://github.com/KeN3395/graphify-plugin">
     <id>graphify.localindex</id>
     <name>Graphify</name>
     <vendor>Graphify Plugin</vendor>
-    <description>Inspect your project's local Graphify index and reports.</description>
+    <description><![CDATA[
+        Graphify builds a local knowledge graph and helps you explore connections in your project from PhpStorm.
+        <ul>
+            <li>Choose which folders to index, check whether the graph is current, and update it after code changes.</li>
+            <li>Search for nodes and relationships, and open the HTML graph, report, and activity log from the Graphify tool window.</li>
+            <li>Connect agents through the project skill or MCP. Enable semantic document indexing with an OpenAI-compatible API.</li>
+        </ul>
+    ]]></description>
+    <change-notes><![CDATA[
+        <h3>0.5.5</h3>
+        <ul>
+            <li>Graphify активируется только после открытия проекта. На стартовом экране PhpStorm подсказки не появляются.</li>
+            <li>В карточке плагина появилось подробное описание возможностей Graphify.</li>
+            <li>Список изменений доступен во вкладке What’s New при просмотре обновления.</li>
+        </ul>
+    ]]></change-notes>
     <depends>com.intellij.modules.platform</depends>
     <depends optional="true" config-file="graphify-git.xml">Git4Idea</depends>
     <extensions defaultExtensionNs="com.intellij">
@@ -10,7 +25,7 @@
         <iconMapper mappingFile="GraphifyIconMappings.json"/>
         <postStartupActivity implementation="graphify.GraphifyStartup"/>
         <projectConfigurable parentId="tools" id="graphify.localindex.settings" displayName="Graphify"
-                             instance="graphify.GraphifyConfigurable" nonDefaultProject="true"/>
+                             provider="graphify.GraphifyConfigurableProvider" nonDefaultProject="true"/>
         <notificationGroup id="Graphify Setup" displayType="BALLOON" isLogByDefault="false"/>
         <notificationGroup id="Graphify" displayType="BALLOON"/>
     </extensions>

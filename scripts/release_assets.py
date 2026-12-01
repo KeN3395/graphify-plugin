@@ -31,6 +31,12 @@ def write_assets(archive, tag, repository_url):
     if tag != f"v{version}" or archive.name != f"graphify-plugin-{version}.zip":
         raise ValueError(f"Archive and tag must match plugin descriptor version {version}")
 
+    description = (descriptor.findtext("description") or "").strip()
+    notes = (descriptor.findtext("change-notes") or "").strip()
+    heading = f"<h3>{version}</h3>"
+    if not description or not notes.startswith(heading) or not notes[len(heading):].strip():
+        raise ValueError(f"Add a description and change notes headed by {heading} to plugin.xml")
+
     root = ET.Element("plugins")
     plugin = ET.SubElement(root, "plugin", {
         "id": plugin_id,
@@ -38,6 +44,9 @@ def write_assets(archive, tag, repository_url):
         "version": version,
     })
     ET.SubElement(plugin, "idea-version", compatibility.attrib)
+    ET.SubElement(plugin, "name").text = descriptor.findtext("name")
+    ET.SubElement(plugin, "description").text = description
+    ET.SubElement(plugin, "change-notes").text = notes
     ET.indent(root)
     ET.ElementTree(root).write(archive.with_name("updatePlugins.xml"), encoding="utf-8", xml_declaration=True)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()

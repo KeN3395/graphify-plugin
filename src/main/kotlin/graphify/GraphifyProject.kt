@@ -6,6 +6,7 @@ import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.openapi.ui.Messages
 import kotlinx.coroutines.Job
 import com.intellij.ide.BrowserUtil
+import com.intellij.ide.lightEdit.LightEdit
 import com.intellij.ide.impl.isTrusted
 import com.intellij.notification.Notification
 import com.intellij.notification.NotificationAction
@@ -23,6 +24,7 @@ import kotlinx.coroutines.channels.Channel
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.openapi.wm.ToolWindowManager
+import com.intellij.openapi.wm.ex.WelcomeScreenProjectProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -558,8 +560,12 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     }
 }
 
+internal fun isGraphifyProject(project: Project): Boolean =
+    !project.isDefault && !project.isDisposed && project.basePath != null &&
+        !LightEdit.owns(project) && !WelcomeScreenProjectProvider.isWelcomeScreenProject(project)
+
 internal class GraphifyStartup : ProjectActivity {
     override suspend fun execute(project: Project) {
-        project.service<GraphifyProject>().start()
+        if (isGraphifyProject(project)) project.service<GraphifyProject>().start()
     }
 }

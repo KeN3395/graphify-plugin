@@ -7,6 +7,7 @@ import com.intellij.openapi.components.StoragePathMacros
 import com.intellij.openapi.components.SerializablePersistentStateComponent
 import com.intellij.openapi.components.service
 import com.intellij.openapi.options.BoundConfigurable
+import com.intellij.openapi.options.ConfigurableProvider
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogPanel
 import com.intellij.openapi.ui.Messages
@@ -112,6 +113,12 @@ internal fun relativeIndexPath(input: String): Path? {
         return null
     }
     return path.takeUnless { it.isAbsolute || it.toString().isEmpty() || it.startsWith("..") || it.any { part -> part.toString().equals(".git", ignoreCase = true) } }
+}
+
+internal class GraphifyConfigurableProvider(private val project: Project) : ConfigurableProvider() {
+    override fun canCreateConfigurable() = isGraphifyProject(project)
+
+    override fun createConfigurable() = GraphifyConfigurable(project)
 }
 
 internal class GraphifyConfigurable(private val project: Project) : BoundConfigurable("Graphify") {

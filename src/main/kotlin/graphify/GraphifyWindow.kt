@@ -49,6 +49,8 @@ import javax.swing.JPanel
 import javax.swing.JProgressBar
 
 internal class GraphifyWindow : ToolWindowFactory, DumbAware {
+    override suspend fun isApplicableAsync(project: Project) = isGraphifyProject(project)
+
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val graphify = project.service<GraphifyProject>()
         val headline = JBLabel().apply { font = font.deriveFont(Font.BOLD) }
