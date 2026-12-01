@@ -28,8 +28,8 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
                     "При необходимости он установит движок Graphify из PyPI в отдельное окружение.")
             }
             row {
-                comment("Для семантики документов можно отдельно настроить корпоративный Qwen " +
-                    "или другой OpenAI-совместимый API в Settings → Tools → Graphify.")
+                comment("Для семантической индексации документов можно настроить " +
+                    "OpenAI-совместимый API в Settings → Tools → Graphify.")
             }
             fields.rows(this, setup = true)
             row { cell(skip) }
