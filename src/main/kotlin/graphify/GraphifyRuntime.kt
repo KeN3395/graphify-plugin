@@ -15,10 +15,11 @@ internal object GraphifyRuntime {
         "raise SystemExit(version('graphifyy') != '0.9.96')"
     private val pythonProbe = "import sys; raise SystemExit(not ((3, 11, 5) <= sys.version_info < (3, 15)))"
 
-    suspend fun prepare(configured: String, onProgress: (String) -> Unit = {}): Path = installLock.withLock {
+    suspend fun prepare(configured: String, requireOpenAi: Boolean = false, onProgress: (String) -> Unit = {}): Path = installLock.withLock {
+        val probe = if (requireOpenAi) "from openai import OpenAI; $engineProbe" else engineProbe
         runInterruptible(Dispatchers.IO) {
             val selected = runCatching { Path.of(configured) }.getOrNull()
-            if (selected != null && usable(selected, engineProbe)) return@runInterruptible selected
+            if (selected != null && usable(selected, probe)) return@runInterruptible selected
 
             val storage = Path.of(PathManager.getSystemPath(), "graphify", "python")
             Files.createDirectories(storage)
@@ -26,7 +27,7 @@ internal object GraphifyRuntime {
                 entries.asSequence()
                     .filter { Files.isRegularFile(it.resolve(".ready")) }
                     .map { it.resolve("bin/python") }
-                    .firstOrNull { usable(it, engineProbe) }
+                    .firstOrNull { usable(it, probe) }
             }
             if (runtime != null) return@runInterruptible runtime
 
@@ -50,7 +51,7 @@ internal object GraphifyRuntime {
                     "--index-url", "https://pypi.org/simple", "graphifyy[mcp,openai]==0.9.96"), 600)) {
                     "Не удалось установить Graphify из PyPI. Проверьте доступ к pypi.org."
                 }
-                check(usable(target, engineProbe)) { "Установленное окружение Graphify не прошло проверку." }
+                check(usable(target, probe)) { "Установленное окружение Graphify не прошло проверку." }
                 Files.createFile(environment.resolve(".ready"))
                 target
             } catch (error: Exception) {

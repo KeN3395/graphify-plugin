@@ -135,7 +135,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         operationText.value = "Проверяю окружение Graphify…"
         scope.launch(Dispatchers.EDT) {
             try {
-                settings.pythonPath = GraphifyRuntime.prepare(settings.pythonPath).toString()
+                settings.pythonPath = GraphifyRuntime.prepare(settings.pythonPath, requireOpenAi = true).toString()
                 operationText.value = "Окружение Graphify готово."
                 onReady()
             } catch (error: CancellationException) {
@@ -190,7 +190,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 }
             }
             val result = try {
-                settings.pythonPath = GraphifyRuntime.prepare(settings.pythonPath, ::showStage).toString()
+                settings.pythonPath = GraphifyRuntime.prepare(settings.pythonPath, requireOpenAi = settings.providerUrl.isNotBlank(), onProgress = ::showStage).toString()
                 operationText.value = "Сохранение области индексации…"
                 GraphifyRunner.execute(project, root, root.resolve(relative), settings.state, "setup-project", request,
                     onProgress = { stage ->
@@ -556,6 +556,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             if (fields.isEmpty()) "Запросы не отправлялись. Проверьте профиль провайдера в настройках Graphify."
             else "Запросы не отправлялись. Проверьте следующие поля: ${fields.joinToString()}."
         }
+        "openai-sdk-missing" -> "Запросы не отправлялись. Выбранный Python не может загрузить OpenAI SDK. Нажмите «Подготовить окружение» в настройках Graphify."
         "provider-timeout" -> "Провайдер не ответил вовремя."
         "provider-error" -> result["http_status"]?.asInt?.let { "Провайдер вернул HTTP $it." }
             ?: "Не удалось выполнить запрос к провайдеру."

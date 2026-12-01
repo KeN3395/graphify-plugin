@@ -62,7 +62,8 @@ class RunnerTest(unittest.TestCase):
             fixture.write_text("# Example")
             env = {"OPENAI_BASE_URL": "https://synthetic.invalid/v1", "OPENAI_API_KEY": "test-key",
                    "OPENAI_MODEL": "example"}
-            with patch.dict(os.environ, env), patch.dict(sys.modules, {"graphify": graphify, "graphify.llm": llm}):
+            with patch.dict(os.environ, env), patch.dict(sys.modules, {"graphify": graphify, "graphify.llm": llm}), \
+                    patch.object(runner, "openai_available", return_value=True):
                 from unittest.mock import Mock
                 llm.extract_corpus_parallel = Mock(side_effect=TimeoutError("test-key"))
                 details = {}
@@ -145,7 +146,12 @@ class GraphifyLifecycleTest(unittest.TestCase):
         stages = []
         provider = {"OPENAI_BASE_URL": "https://example.invalid/private?token=ignored-key",
                     "OPENAI_MODEL": "example", "OPENAI_API_KEY": "ignored-key"}
-        with patch.dict(os.environ, provider), patch("graphify.llm.extract_corpus_parallel", side_effect=incomplete):
+        with patch.dict(os.environ, provider), patch.object(runner, "openai_available", return_value=False):
+            self.assertEqual(self.run_operation("update-docs")["reason"], "openai-sdk-missing")
+        attempt = json.loads((self.out / "documents-attempt.json").read_text())
+        self.assertNotIn("destination", attempt)
+        with patch.dict(os.environ, provider), patch.object(runner, "openai_available", return_value=True), \
+                patch("graphify.llm.extract_corpus_parallel", side_effect=incomplete):
             result = self.run_operation("update-docs", progress=stages.append)
         self.assertEqual(result["state"], "partial")
         self.assertEqual(stages, ["documents-provider", "documents-progress:1:1"])
@@ -160,7 +166,8 @@ class GraphifyLifecycleTest(unittest.TestCase):
 
         complete = {"nodes": [{"id": "guide_concept", "label": "Guide concept",
                                "source_file": "src/guide.md", "_origin": "semantic"}], "edges": []}
-        with patch.dict(os.environ, provider), patch("graphify.llm.extract_corpus_parallel", return_value=complete):
+        with patch.dict(os.environ, provider), patch.object(runner, "openai_available", return_value=True), \
+                patch("graphify.llm.extract_corpus_parallel", return_value=complete):
             result = self.run_operation("update-docs")
         self.assertEqual((result["state"], result["indexed"]), ("updated", 1))
         self.assertEqual(json.loads((self.out / "documents-queue.json").read_text())["count"], 0)

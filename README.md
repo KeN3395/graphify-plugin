@@ -66,12 +66,12 @@
 
 Makefile использует Gradle Wrapper и Java 25 из `/Applications/PhpStorm.app`. Для другой установки укажите `PHPSTORM_PATH` и `JAVA_HOME`.
 
-Чтобы выпустить версию, поменяйте `version` в `build.gradle.kts` и обновите `<change-notes>` в `src/main/resources/META-INF/plugin.xml`. Укажите новую версию в заголовке `<h3>` и перечислите изменения для пользователей. Закоммитьте изменения и отправьте тег той же версии. Например, для версии `0.5.9`:
+Чтобы выпустить версию, поменяйте `version` в `build.gradle.kts` и обновите `<change-notes>` в `src/main/resources/META-INF/plugin.xml`. Укажите новую версию в заголовке `<h3>` и перечислите изменения для пользователей. Закоммитьте изменения и отправьте тег той же версии. Например, для версии `0.5.10`:
 
 ```sh
 git push origin main
-git tag -a v0.5.9 -m "Graphify 0.5.9"
-git push origin v0.5.9
+git tag -a v0.5.10 -m "Graphify 0.5.10"
+git push origin v0.5.10
 ```
 
 GitHub Actions собирает и проверяет ZIP, сверяет версию с тегом и публикует GitHub Release с ZIP, контрольной суммой SHA-256 и `updatePlugins.xml`. Статус сборки доступен во вкладке [Actions](https://github.com/KeN3395/graphify-plugin/actions/workflows/release.yml).

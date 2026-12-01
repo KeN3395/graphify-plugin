@@ -241,6 +241,14 @@ class DocumentFailureSummary:
         pass
 
 
+def openai_available():
+    try:
+        from openai import OpenAI
+    except ImportError:
+        return False
+    return callable(OpenAI)
+
+
 def extract_documents(root, out, documents, attempt, progress=lambda stage: None):
     if not documents:
         return None
@@ -252,6 +260,9 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
     ) if not available]
     if missing:
         attempt.update(reason="provider-not-configured", missing_provider_fields=missing)
+        return None
+    if not openai_available():
+        attempt["reason"] = "openai-sdk-missing"
         return None
     # Only publish the origin. An endpoint path, user info or query may contain credentials.
     attempt.update(destination=f"{base.scheme}://{base.netloc.rsplit('@', 1)[-1]}", model=model if model != key else "",
