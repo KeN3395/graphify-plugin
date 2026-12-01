@@ -123,6 +123,27 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         }
     }
 
+    fun configureIndex(directory: String, data: JsonObject, completed: (JsonObject) -> Unit) {
+        val root = project.basePath?.let(Path::of)
+        val relative = relativeIndexPath(directory)
+        if (!project.isTrusted() || root == null || relative == null) {
+            completed(JsonObject().apply { addProperty("state", "failed") })
+            return
+        }
+        val config = project.service<GraphifySettings>().state
+        scope.launch(Dispatchers.EDT) {
+            val result = try {
+                GraphifyRunner.execute(project, root, root.resolve(relative), config, "index-settings", data)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                JsonObject().apply { addProperty("state", "failed") }
+            }
+            completed(result)
+            refreshNow()
+        }
+    }
+
     fun cancelOperation() { operationJob?.cancel() }
 
     fun run(operation: String, data: JsonObject? = null, showResult: Boolean = true,

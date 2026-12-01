@@ -145,6 +145,25 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual(result["state"], "ok")
         self.assertFalse((self.out / ".scope_changed").exists())
 
+    def test_applying_index_settings_updates_scope_and_rule_files(self):
+        self.run_operation("rebuild")
+        agents = self.root / "AGENTS.md"
+        agents.write_text("# Existing project rules\n")
+        self.git("add", "AGENTS.md")
+        self.git("commit", "-qm", "add project rules")
+        preview = self.run_operation("index-settings", {"prepare_rules": True})
+        self.assertIn("AGENT_RULES.md", preview["rules"])
+        self.assertEqual(agents.read_text(), "# Existing project rules\n")
+        result = self.run_operation("index-settings", {
+            "save": True, "write_rules": True, "include_roots": ["src"], "exclude": ["*.png"],
+        })
+        self.assertEqual(result["state"], "ok")
+        self.assertEqual(self.run_operation("check")["state"], "reindex")
+        self.assertIn("*.png", (self.out / "AGENT_RULES.md").read_text())
+        self.assertIn("# Existing project rules", agents.read_text())
+        self.assertNotIn("*.png", agents.read_text())
+        self.assertEqual(agents.read_text().count("graphify:managed:start"), 1)
+
     def test_scope_editor_can_repair_missing_previous_directory(self):
         (self.out / "scope.json").write_text(json.dumps({"include_roots": ["missing"]}))
         self.assertEqual(self.run_operation("scope")["count"], 0)

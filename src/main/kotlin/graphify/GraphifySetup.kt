@@ -5,12 +5,13 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.ui.components.JBCheckBox
-import com.intellij.ui.components.JBTextField
 import com.intellij.ui.dsl.builder.panel
 
 internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
     val settings = project.service<GraphifySettings>()
-    val directory = JBTextField(settings.indexDirectory, 30)
+    val fields = GraphifyIndexFields(project, graphify, settings.indexDirectory)
+    fields.writeAutomatically.isSelected = settings.syncAgentRules
+    fields.reset()
     val skip = JBCheckBox("Не показывать снова", !settings.onboardingEnabled)
     val dialog = object : DialogWrapper(project) {
         init {
@@ -21,23 +22,26 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
         }
 
         override fun createCenterPanel() = panel {
-            row("Каталог индекса:") {
-                cell(directory).comment("Путь относительно проекта. По умолчанию .agents/graphify.")
-            }
+            fields.rows(this)
             row { cell(skip) }
         }
 
-        override fun getPreferredFocusedComponent() = directory
+        override fun getPreferredFocusedComponent() = fields.directory
 
         override fun doValidate(): ValidationInfo? =
-            if (relativeIndexPath(directory.text) == null)
-                ValidationInfo("Укажите каталог внутри проекта.", directory)
+            if (relativeIndexPath(fields.directory.text) == null)
+                ValidationInfo("Укажите каталог внутри проекта.", fields.directory)
             else null
     }
     val accepted = dialog.showAndGet()
     settings.onboardingEnabled = !skip.isSelected
     if (accepted) {
-        settings.indexDirectory = directory.text
-        graphify.run("initialize")
+        val directory = fields.directory.text.trim()
+        val sync = fields.writeAutomatically.isSelected
+        fields.apply {
+            settings.indexDirectory = directory
+            settings.syncAgentRules = sync
+            graphify.run("initialize")
+        }
     }
 }

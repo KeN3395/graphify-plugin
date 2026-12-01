@@ -20,7 +20,7 @@ from status import check, git, git_pathspec, visible_changes, working_changes
 
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "graph.json")
-OPERATIONS = ("check", "scope", "save-scope", "update-code", "update-docs",
+OPERATIONS = ("check", "scope", "save-scope", "index-settings", "update-code", "update-docs",
               "test-provider", "provider-models", "backups", "prune-backups", "initialize", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
 
 
@@ -261,7 +261,7 @@ def update_index(root, out, operation, scope, paths, keep=5):
     scans = scan(root, out, paths, scope)
     tracked = {root / os.fsdecode(f) for f in git(root, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
     eligible = {Path(f) for item in scans for f in item["files"]["code"]} & tracked
-    docs = {Path(f) for item in scans for f in item["files"]["document"]} & tracked
+    docs = ({Path(f) for item in scans for f in item["files"]["document"]} & tracked) - {root / "AGENTS.md"}
     manifest_rows = load_manifest(str(out / "manifest.json"), root=root)
     dirty, _ = classify_manifest_files({"document": sorted(map(str, docs))}, manifest_rows, kind="semantic")
     documents = [Path(f) for f in dirty["document"]]
@@ -505,9 +505,66 @@ def ensure_index_ignored(out):
         os.replace(staged, path)
 
 
+def index_settings(root, out, data):
+    from agent_rules import render, render_pointer, write_index_rules, write_rules
+
+    scope_file = out / "scope.json"
+    if scope_file.is_symlink():
+        raise ValueError("invalid scope configuration")
+    scope = json.loads(scope_file.read_text(encoding="utf-8")) if scope_file.is_file() else {}
+    data = data or {}
+    old_paths = scope_paths(root, scope.get("include_roots", ["."]), require_existing=False)
+    old_patterns = scope.get("exclude", [])
+    paths = scope_paths(root, data["include_roots"]) if "include_roots" in data else old_paths
+    patterns = data.get("exclude", old_patterns)
+    if not isinstance(patterns, list) or not all(isinstance(pattern, str) and "\n" not in pattern and "\r" not in pattern
+                                                  for pattern in patterns):
+        raise ValueError("invalid exclusion list")
+    if any("\n" in path or "\r" in path for path in paths):
+        raise ValueError("invalid index path")
+    block = render_pointer(root, out)
+    guide = render(root, out, paths, patterns)
+    changed = paths != old_paths or patterns != old_patterns
+    if data.get("save") or data.get("write_rules") or data.get("prepare_rules"):
+        from graphify.watch import _rebuild_lock
+
+        if (out / ".rebuild.lock").is_symlink():
+            raise ValueError("symlinked Graphify lock")
+        with _rebuild_lock(out) as locked:
+            if not locked:
+                return {"state": "busy"}
+            ensure_index_ignored(out)
+            if data.get("save") and changed:
+                scope.update(include_roots=[str(root / path) for path in paths], exclude=patterns)
+                with tempfile.TemporaryDirectory(dir=out) as temp:
+                    candidate = Path(temp) / "scope.json"
+                    candidate.write_text(json.dumps(scope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    if (out / "graph.json").is_file():
+                        (out / ".scope_changed").touch()
+                    os.replace(candidate, scope_file)
+            else:
+                if scope_file.is_file():
+                    current_scope = json.loads(scope_file.read_text(encoding="utf-8"))
+                    current_paths = scope_paths(root, current_scope["include_roots"], require_existing=False)
+                    guide = render(root, out, current_paths, current_scope.get("exclude", []))
+                else:
+                    guide = render(root, out, ["."], [])
+            write_index_rules(out, guide)
+    written = False
+    if data.get("write_rules"):
+        try:
+            written = write_rules(root, block)
+        except (OSError, ValueError):
+            return {"state": "failed", "error": "agents-write", "scope_saved": bool(data.get("save") and changed)}
+    return {"state": "ok", "include_roots": paths, "exclude": patterns, "rules": block,
+            "rules_written": written, "scope_changed": bool(data.get("save") and changed)}
+
+
 def execute(root, out, operation, data, keep=5):
     if operation == "check":
         return check(root, out)
+    if operation == "index-settings":
+        return index_settings(root, out, data)
     if not out.is_dir():
         if operation == "backups":
             return {"state": "ok", "backups": []}
@@ -639,8 +696,8 @@ def main():
                 raise ValueError("index must use a dedicated directory")
             out = destination
             os.environ["GRAPHIFY_OUT"] = str(out)
-            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "nodes", "navigate", "export", "restore") and not sys.stdin.isatty() else None
-            if args.operation not in ("check", "test-provider", "provider-models") and version("graphifyy") != "0.9.96":
+            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "index-settings", "nodes", "navigate", "export", "restore") and not sys.stdin.isatty() else None
+            if args.operation not in ("check", "test-provider", "provider-models", "index-settings") and version("graphifyy") != "0.9.96":
                 raise ValueError("unsupported Graphify version")
             with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
                 result = execute(root, out, args.operation, data, args.keep_backups)

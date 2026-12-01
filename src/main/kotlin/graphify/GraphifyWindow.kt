@@ -347,10 +347,22 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             fun lines(text: String) = JsonArray().apply {
                 text.lineSequence().map(String::trim).filter(String::isNotEmpty).forEach { add(it) }
             }
-            graphify.run("save-scope", JsonObject().apply {
+            val settings = project.service<GraphifySettings>()
+            graphify.configureIndex(settings.indexDirectory, JsonObject().apply {
+                addProperty("save", true)
+                addProperty("write_rules", settings.syncAgentRules)
                 add("include_roots", lines(include.text))
                 add("exclude", lines(exclude.text))
-            })
+            }) { result ->
+                val message = when {
+                    result["state"]?.asString == "ok" -> "Область индексации сохранена."
+                    result["error"]?.asString == "agents-write" -> "Не удалось обновить ссылку в AGENTS.md."
+                    result["state"]?.asString == "busy" -> "Индекс занят. Повторите после завершения операции."
+                    else -> "Не удалось сохранить область индексации. Проверьте пути и исключения."
+                }
+                if (result["state"]?.asString == "ok") Messages.showInfoMessage(project, message, "Graphify")
+                else Messages.showErrorDialog(project, message, "Graphify")
+            }
         }
     }
 

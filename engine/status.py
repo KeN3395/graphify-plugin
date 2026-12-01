@@ -15,7 +15,7 @@ def git(root, *args):
 
 
 def visible_changes(root, paths, scope, raw):
-    names = [root / os.fsdecode(path) for path in raw.split(b"\0") if path]
+    names = [root / os.fsdecode(path) for path in raw.split(b"\0") if path and path != b"AGENTS.md"]
     if not names:
         return False
     try:

@@ -40,6 +40,7 @@ internal class GraphifySettings :
         val backupRetention: String = "5",
         val onboardingEnabled: Boolean = true,
         val indexUsedBefore: Boolean = false,
+        val syncAgentRules: Boolean = false,
     )
 
     var indexDirectory: String
@@ -82,6 +83,10 @@ internal class GraphifySettings :
         get() = state.onboardingEnabled
         set(value) { updateState { it.copy(onboardingEnabled = value) } }
 
+    var syncAgentRules: Boolean
+        get() = state.syncAgentRules
+        set(value) { updateState { it.copy(syncAgentRules = value) } }
+
     fun markIndexUsed() {
         if (!state.indexUsedBefore) updateState { it.copy(indexUsedBefore = true) }
     }
@@ -103,6 +108,7 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
     override fun createPanel(): DialogPanel {
         val settings = project.service<GraphifySettings>()
         val graphify = project.service<GraphifyProject>()
+        val indexFields = GraphifyIndexFields(project, graphify, settings.indexDirectory)
         var token: javax.swing.JPasswordField? = null
         val urlField = com.intellij.ui.components.JBTextField(28)
         val modelField = com.intellij.openapi.ui.ComboBox<String>().apply { isEditable = true }
@@ -170,16 +176,8 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
             }
         }
         return panel {
-            group("Индекс проекта") {
-                row("Каталог индекса:") {
-                    textField()
-                        .bindText(settings::indexDirectory)
-                        .comment("Путь относительно корня проекта. По умолчанию .agents/graphify.")
-                        .validationOnApply {
-                            if (relativeIndexPath(it.text) == null) error("Укажите каталог внутри проекта.")
-                            else null
-                        }
-                }
+            group("Индекс проекта и правила для агентов") {
+                indexFields.rows(this)
             }
             row {
                 checkBox("Уведомлять, когда граф требует обновления")
@@ -267,11 +265,18 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                 }
                 row { cell(feedbackPanel).align(AlignX.FILL).resizableColumn() }
             }
+            onIsModified {
+                indexFields.scopesEdited() || settings.indexDirectory != indexFields.directory.text.trim() ||
+                    settings.syncAgentRules != indexFields.writeAutomatically.isSelected
+            }
             onIsModified { selectedModel() != settings.providerModel }
             onIsModified { token?.password?.let { value ->
                 value.isNotEmpty().also { value.fill('\u0000') }
             } ?: false }
             onReset {
+                indexFields.directory.text = settings.indexDirectory
+                indexFields.writeAutomatically.isSelected = settings.syncAgentRules
+                indexFields.reset()
                 token?.text = ""
                 modelField.model = javax.swing.DefaultComboBoxModel()
                 modelField.editor.item = settings.providerModel
@@ -279,6 +284,19 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                 refreshKeyStatus()
             }
             onApply {
+                val directory = indexFields.directory.text.trim()
+                if (relativeIndexPath(directory) == null) {
+                    throw com.intellij.openapi.options.ConfigurationException("Укажите каталог индекса внутри проекта.")
+                }
+                val indexChanged = directory != settings.indexDirectory || indexFields.scopesEdited() ||
+                    settings.syncAgentRules != indexFields.writeAutomatically.isSelected
+                if (indexChanged) {
+                    val sync = indexFields.writeAutomatically.isSelected
+                    indexFields.apply {
+                        settings.indexDirectory = directory
+                        settings.syncAgentRules = sync
+                    }
+                }
                 settings.providerModel = selectedModel()
                 token?.password?.let {
                     if (it.isNotEmpty()) graphify.storeToken(urlField.text.trim(), String(it)) { stored ->
