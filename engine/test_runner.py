@@ -198,6 +198,14 @@ class GraphifyLifecycleTest(unittest.TestCase):
         nodes = runner.validate_graph(destination / "graph.json")["nodes"]
         self.assertTrue(any(node.get("source_file") == "backend/src/main.php" for node in nodes))
 
+    def test_setup_reports_unparseable_sources_without_publishing_graph(self):
+        with patch("graphify.extract.extract", return_value={"failed_sources": [str(self.source)]}):
+            result = self.run_operation("setup-project", {"include_roots": ["src"]})
+        self.assertEqual(result["error"], "ast-failed-sources")
+        self.assertEqual(result["failed_count"], 1)
+        self.assertEqual(result["failed_files"], ["src/main.php"])
+        self.assertFalse((self.out / "graph.json").exists())
+
     def test_initialize_only_on_request_and_ignore_the_index(self):
         destination = self.root / ".agents" / "custom-index"
         self.assertEqual(runner.execute(self.root, destination, "check", None)["state"], "missing")

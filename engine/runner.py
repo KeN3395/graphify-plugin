@@ -391,8 +391,10 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         return {"state": "partial" if pending else "current", "documents": len(documents)}
     from graphify.extract import extract
     ast = extract(sources, cache_root=out, root=root, parallel=False) if sources else {"nodes": [], "edges": []}
-    if ast.get("failed_sources"):
-        raise ValueError(f"{len(ast['failed_sources'])} AST sources failed")
+    if failed_sources := ast.get("failed_sources"):
+        files = document_paths(root, [root / file for file in failed_sources])
+        return {"state": "failed", "error": "ast-failed-sources",
+                "failed_count": len(failed_sources), "failed_files": files[:12]}
     with tempfile.TemporaryDirectory(prefix=".graphify-ast-", dir=out) as directory:
         staged = Path(directory)
         base = staged / "base.json"
@@ -825,7 +827,7 @@ def log_operation(out, operation, result):
         fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             fields = {"time": datetime.now(timezone.utc).isoformat(), "operation": operation}
-            fields.update({key: result[key] for key in ("state", "error", "documents", "layer_warnings", "reason", "indexed", "removed", "failed_chunks", "http_status")
+            fields.update({key: result[key] for key in ("state", "error", "documents", "layer_warnings", "reason", "indexed", "removed", "failed_chunks", "http_status", "failed_count", "failed_files")
                            if key in result})
             handle.write(json.dumps(fields) + "\n")
     except OSError:

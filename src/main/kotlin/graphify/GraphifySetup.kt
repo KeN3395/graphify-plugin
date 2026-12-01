@@ -80,6 +80,7 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
                     state == "git-required" -> "Выберите папки одного Git-репозитория с первым коммитом."
                     state == "dirty" -> "В области индексации есть незакоммиченные изменения."
                     state == "busy" -> "Индекс занят другой операцией."
+                    result["error"]?.asString == "ast-failed-sources" -> astFailureMessage(result)
                     result["error"]?.asString == "agents-write" -> "Не удалось записать ссылку в AGENTS.md."
                     else -> result["detail"]?.takeUnless { it.isJsonNull }?.asString
                         ?: "Проверьте каталог индекса, область сканирования и окружение Graphify."
@@ -87,5 +88,17 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
                 Messages.showErrorDialog(project, reason, "Graphify")
             }
         }
+    }
+}
+
+
+internal fun astFailureMessage(result: com.google.gson.JsonObject): String {
+    val count = result["failed_count"]?.asInt ?: 0
+    val files = result.getAsJsonArray("failed_files")?.map { it.asString }.orEmpty()
+    return buildString {
+        appendLine("Graphify не смог разобрать файлов: $count.")
+        for (file in files) appendLine(file)
+        if (count > files.size) appendLine("В списке показаны первые ${files.size} файлов.")
+        append("Проверьте эти файлы или добавьте их в исключения области индексации.")
     }
 }

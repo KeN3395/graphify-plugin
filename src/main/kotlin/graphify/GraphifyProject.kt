@@ -362,6 +362,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "removed" -> "Индекс перемещён в резервную копию."
                     "restored" -> "Индекс восстановлен."
                     "failed" -> when (val reason = result["error"]?.asString) {
+                        "ast-failed-sources" -> astFailureMessage(result)
                         "svg-dependency" -> "Для экспорта SVG установите matplotlib в Python исполнителя."
                         else -> "Операция завершилась ошибкой. ${reason.orEmpty()}"
                     }
