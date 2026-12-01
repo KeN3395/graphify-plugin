@@ -139,6 +139,12 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual(self.run_operation("restore")["state"], "restored")
         self.assertEqual(self.run_operation("check")["state"], "current")
 
+    def test_unchanged_scope_does_not_force_reindex(self):
+        (self.out / "scope.json").write_text(json.dumps({"include_roots": ["src", "."]}))
+        result = self.run_operation("save-scope", {"include_roots": [".", "src"], "exclude": []})
+        self.assertEqual(result["state"], "ok")
+        self.assertFalse((self.out / ".scope_changed").exists())
+
     def test_scope_editor_can_repair_missing_previous_directory(self):
         (self.out / "scope.json").write_text(json.dumps({"include_roots": ["missing"]}))
         self.assertEqual(self.run_operation("scope")["count"], 0)

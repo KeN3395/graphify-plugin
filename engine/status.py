@@ -77,14 +77,17 @@ def check(root, out):
     try:
         git(root, "cat-file", "-e", indexed + "^{commit}")
     except subprocess.CalledProcessError:
-        return {**state, "state": "reindex", "indexed_commit": indexed, "head": head,
+        return {**state, "state": "reindex", "reason": "missing-commit", "indexed_commit": indexed, "head": head,
                 "nodes": len(graph["nodes"]), "links": len(graph["links"])}
     changed = indexed != head and visible_changes(root, paths, scope, git(
         root, "diff", "--no-renames", "--name-only", "-z", indexed, head, *git_pathspec(paths)
     ))
     pending = (out / "needs_update").is_file()
+    scope_changed = (out / ".scope_changed").exists()
+    if scope_changed and not dirty:
+        state["reason"] = "scope-changed"
     state.update(
-        state="dirty" if dirty else "reindex" if (out / ".scope_changed").exists()
+        state="dirty" if dirty else "reindex" if scope_changed
         else "stale" if changed or pending else "current",
         indexed_commit=indexed, head=head, documents_pending=pending,
         scoped_commit_changes=changed, nodes=len(graph["nodes"]), links=len(graph["links"]),

@@ -23,6 +23,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import com.intellij.openapi.application.EDT
 import java.awt.BorderLayout
+import java.awt.FlowLayout
 import javax.swing.JButton
 import javax.swing.JLabel
 import javax.swing.JMenuItem
@@ -37,7 +38,16 @@ import javax.swing.JTabbedPane
 internal class GraphifyWindow : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val graphify = project.service<GraphifyProject>()
-        val status = readOnlyText()
+        val status = readOnlyText().apply {
+            font = JLabel().font
+            isOpaque = false
+            border = JBUI.Borders.empty(2, 2, 4, 2)
+        }
+        val primary = JButton("Обновить код").apply {
+            isEnabled = false
+            putClientProperty("JButton.buttonType", "default")
+            addActionListener { graphify.state.value.action?.let(graphify::runIndexAction) }
+        }
         val report = readOnlyText()
         val log = readOnlyText()
         val tabs = JTabbedPane().apply {
@@ -45,13 +55,15 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             addTab("Журнал", JBScrollPane(log))
         }
         val operationStatus = JLabel()
-        val actions = JPanel().apply {
-            add(JButton("Действия").apply {
+        val actions = JPanel(FlowLayout(FlowLayout.LEADING, JBUI.scale(6), 0)).apply {
+            add(primary)
+            add(JButton("Ещё").apply {
                 addActionListener {
                     JPopupMenu().apply {
                         fun item(label: String, action: () -> Unit) {
                             add(JMenuItem(label).apply { addActionListener { action() } })
                         }
+                        item("Открыть граф") { graphify.openGraph() }
                         item("Найти узел") {
                             val query = Messages.showInputDialog(project, "Символ, файл или сообщество", "Graphify", null)
                             if (query != null) graphify.run("nodes", JsonObject().apply { addProperty("query", query) },
@@ -78,34 +90,40 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                         item("История и восстановление индекса") {
                             graphify.run("backups", resultAction = { showBackups(project, graphify, it) })
                         }
+                        item("Проверить свежесть") { graphify.refreshNow() }
+                        item("Настройки") {
+                            ShowSettingsUtil.getInstance().showSettingsDialog(project, GraphifyConfigurable::class.java)
+                        }
                         item("Отменить текущую операцию") { graphify.cancelOperation() }
                     }.show(this, 0, height)
                 }
             })
-            add(JButton("Проверить").apply { addActionListener { graphify.refreshNow() } })
-            add(JButton("Настройки").apply {
-                addActionListener {
-                    ShowSettingsUtil.getInstance().showSettingsDialog(project, GraphifyConfigurable::class.java)
-                }
-            })
-            add(JButton("Открыть граф").apply { addActionListener { graphify.openGraph() } })
         }
-        val panel = JPanel(BorderLayout(JBUI.scale(8), JBUI.scale(8))).apply {
+        val panel = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
             border = JBUI.Borders.empty(8)
-            add(status, BorderLayout.NORTH)
+            add(JPanel(BorderLayout(0, JBUI.scale(6))).apply {
+                add(actions, BorderLayout.NORTH)
+                add(status, BorderLayout.CENTER)
+                add(operationStatus, BorderLayout.SOUTH)
+            }, BorderLayout.NORTH)
             add(tabs, BorderLayout.CENTER)
-            add(JPanel(BorderLayout()).apply {
-                add(operationStatus, BorderLayout.NORTH)
-                add(actions, BorderLayout.SOUTH)
-            }, BorderLayout.SOUTH)
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
         val content = ContentFactory.getInstance().createContent(panel, "", false)
         content.setDisposer { scope.cancel() }
         toolWindow.contentManager.addContent(content)
-        scope.launch { graphify.operationStatus.collect { operationStatus.text = it } }
+        scope.launch {
+            graphify.operationStatus.collect {
+                operationStatus.text = it.lineSequence().firstOrNull().orEmpty()
+                operationStatus.isVisible = it.isNotBlank()
+            }
+        }
+        scope.launch { graphify.busy.collect { primary.isEnabled = !it && graphify.state.value.action != null } }
         scope.launch {
             graphify.state.collect {
+                primary.text = it.action?.label ?: IndexAction.UPDATE.label
+                primary.isEnabled = it.action != null && !graphify.busy.value
+                primary.toolTipText = it.status.lineSequence().first()
                 replaceText(status, it.status)
                 replaceText(report, it.report.ifEmpty { "Отчёт отсутствует." })
                 replaceText(log, it.log.ifEmpty { "Журнал отсутствует." })

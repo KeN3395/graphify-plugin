@@ -565,14 +565,18 @@ def execute(root, out, operation, data, keep=5):
             scope, paths = read_scope(root, out, require_existing=operation != "scope")
         if operation in ("scope", "save-scope"):
             if operation == "save-scope":
-                scope.update(include_roots=[str(root / path) for path in paths], exclude=data["exclude"])
-                with tempfile.TemporaryDirectory(dir=out) as temp:
-                    candidate = Path(temp) / "scope.json"
-                    candidate.write_text(json.dumps(scope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    patterns = data["exclude"]
-                    if not isinstance(patterns, list) or not all(isinstance(item, str) for item in patterns):
-                        raise ValueError("invalid scan exclusions")
-                    if not (out / "scope.json").is_file() or (out / "scope.json").read_bytes() != candidate.read_bytes():
+                patterns = data["exclude"]
+                if not isinstance(patterns, list) or not all(isinstance(item, str) for item in patterns):
+                    raise ValueError("invalid scan exclusions")
+                try:
+                    previous_paths = scope_paths(root, scope.get("include_roots", ["."]), require_existing=False)
+                except (ValueError, TypeError):
+                    previous_paths = []
+                if paths != previous_paths or patterns != scope.get("exclude", []):
+                    scope.update(include_roots=[str(root / path) for path in paths], exclude=patterns)
+                    with tempfile.TemporaryDirectory(dir=out) as temp:
+                        candidate = Path(temp) / "scope.json"
+                        candidate.write_text(json.dumps(scope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                         (out / ".scope_changed").touch()
                         os.replace(candidate, out / "scope.json")
             scans = scan(root, out, paths, scope)

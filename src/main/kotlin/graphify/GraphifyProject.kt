@@ -37,6 +37,13 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 
+internal enum class IndexAction(val label: String, val operation: String?) {
+    UPDATE("Обновить код", "update-code"),
+    REBUILD("Переиндексировать", "rebuild"),
+    DOCS("Обновить документацию", "update-docs"),
+    SETUP("Создать индекс", null),
+}
+
 internal data class GraphifySnapshot(
     val status: String,
     val report: String = "",
@@ -45,6 +52,7 @@ internal data class GraphifySnapshot(
     val canUpdateCode: Boolean = false,
     val indexMissing: Boolean = false,
     val indexSeen: Boolean = false,
+    val action: IndexAction? = null,
 )
 
 @Service(Service.Level.PROJECT)
@@ -62,6 +70,13 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     private var operationJob: Job? = null
     private val operationText = MutableStateFlow("")
     val operationStatus = operationText.asStateFlow()
+    private val operationRunning = MutableStateFlow(false)
+    val busy = operationRunning.asStateFlow()
+
+    fun runIndexAction(action: IndexAction) {
+        if (action == IndexAction.SETUP) showGraphifySetup(project, this)
+        else action.operation?.let { run(it) }
+    }
 
     fun storeToken(token: String?) {
         val endpoint = project.service<GraphifySettings>().providerUrl
@@ -82,6 +97,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         val settings = project.service<GraphifySettings>()
         val out = settings.indexPath(root) ?: return
         val config = settings.state
+        operationRunning.value = true
         operationText.value = "Graphify выполняет операцию…"
         operationJob = scope.launch(Dispatchers.EDT) {
             try {
@@ -111,6 +127,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     settings.markIndexUsed()
                 }
                 operationText.value = message
+                operationRunning.value = false
                 if (resultAction != null && state == "ok") {
                     operationJob = null
                     resultAction(result)
@@ -123,6 +140,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 operationText.value = "Исполнитель недоступен. Проверьте путь к Python в настройках."
                 if (showResult) Messages.showErrorDialog(project, operationText.value, "Graphify")
             } finally {
+                if (operationJob == kotlin.coroutines.coroutineContext[Job] || operationJob == null) {
+                    operationRunning.value = false
+                }
                 refreshNow()
             }
         }
@@ -190,9 +210,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                             ToolWindowManager.getInstance(project).getToolWindow("Graphify")?.activate(null)
                         })
                         .also {
-                            if (snapshot.canUpdateCode) it.addAction(NotificationAction.createSimple("Обновить код") {
-                                run("update-code")
-                            })
+                            snapshot.action?.let { action ->
+                                it.addAction(NotificationAction.createSimple(action.label) { runIndexAction(action) })
+                            }
                             it.notify(project)
                         }
                 }
@@ -212,7 +232,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             ?: return GraphifySnapshot("Каталог проекта отсутствует.")
         val out = project.service<GraphifySettings>().indexPath(root)
             ?: return GraphifySnapshot("Укажите каталог индекса в настройках Graphify.")
-        if (!Files.exists(out)) return GraphifySnapshot("Индекс Graphify отсутствует.", indexMissing = true)
+        if (!Files.exists(out)) return GraphifySnapshot("Индекс Graphify отсутствует.", indexMissing = true, action = IndexAction.SETUP)
         if (!Files.isDirectory(out)) return GraphifySnapshot("Путь индекса занят файлом.")
         if (!isInsideProject(root, out)) return GraphifySnapshot("Каталог индекса находится вне проекта.")
         val graphExists = Files.isRegularFile(out.resolve("graph.json"), java.nio.file.LinkOption.NOFOLLOW_LINKS)
@@ -222,7 +242,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     entries.any { Files.isRegularFile(it.resolve("graph.json"), java.nio.file.LinkOption.NOFOLLOW_LINKS) }
                 }
             }.getOrDefault(false)
-            return GraphifySnapshot("Индекс Graphify отсутствует.", indexMissing = !history, indexSeen = history)
+            return GraphifySnapshot("Индекс Graphify отсутствует.", indexMissing = !history, indexSeen = history, action = IndexAction.SETUP)
         }
         val report = readArtifact(out, "GRAPH_REPORT.md", tail = false)
         val log = listOf("update.log", "ide-update.log").mapNotNull { name ->
@@ -251,7 +271,11 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "current" -> "Индекс актуален."
                     "dirty" -> "В области индексации есть незакоммиченные изменения."
                     "stale" -> "Индекс требует обновления."
-                    "reindex" -> "Область индексации или история Git изменилась. Нужен полный реиндекс."
+                    "reindex" -> when (result["reason"]?.asString) {
+                        "scope-changed" -> "Область индексации изменилась. Переиндексируйте граф."
+                        "missing-commit" -> "Коммит индекса отсутствует в истории Git. Переиндексируйте граф."
+                        else -> "Нужен полный реиндекс."
+                    }
                     "missing" -> "Индекс Graphify отсутствует."
                     else -> when (result["error"]?.asString) {
                         "ValueError", "JSONDecodeError", "TypeError", "KeyError" -> "Проверьте конфигурацию области и формат графа."
@@ -267,9 +291,15 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     commit?.let { "Индекс: ${it.take(9)} · узлов: ${result["nodes"].asInt} · связей: ${result["links"].asInt}" },
                     "Документация ожидает обновления.".takeIf { pending },
                 ).joinToString("\n")
-                val key = "${result["head"]}:$commit:$pending".takeIf { state == "stale" || state == "reindex" }
-                GraphifySnapshot(details, report, log, key,
-                    state == "stale" && result["scoped_commit_changes"]?.asBoolean == true, indexSeen = graphExists)
+                val key = "$state:${result["head"]}:$commit:$pending".takeIf { state == "stale" || state == "reindex" }
+                val canUpdate = state == "stale" && result["scoped_commit_changes"]?.asBoolean == true
+                val action = when {
+                    state == "reindex" -> IndexAction.REBUILD
+                    canUpdate || state == "current" -> IndexAction.UPDATE
+                    state == "stale" && pending -> IndexAction.DOCS
+                    else -> null
+                }
+                GraphifySnapshot(details, report, log, key, canUpdate, indexSeen = graphExists, action = action)
             } finally {
                 if (process.isAlive) process.destroyForcibly()
             }
