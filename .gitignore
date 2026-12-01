@@ -1,6 +1,23 @@
+# macOS and IDE
+.DS_Store
+.idea/
+*.iml
+
+# Gradle and PhpStorm plugin builds
 .gradle/
 .intellijPlatform/
 .kotlin/
-.idea/
 build/
+
+# Python environments and caches
 __pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Local configuration and graph artifacts
+.env
+.env.*
+!.env.example
+/.agents/graphify/
+/graphify-out/

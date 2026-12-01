@@ -11,9 +11,15 @@ repositories {
     intellijPlatform { defaultRepositories() }
 }
 
+val phpStormVersion = providers.gradleProperty("phpStormVersion")
+
 dependencies {
     intellijPlatform {
-        local(providers.gradleProperty("phpStormPath").orElse("/Applications/PhpStorm.app"))
+        if (phpStormVersion.isPresent) {
+            phpstorm(phpStormVersion.get())
+        } else {
+            local(providers.gradleProperty("phpStormPath").orElse("/Applications/PhpStorm.app"))
+        }
         bundledPlugin("Git4Idea")
     }
 }
