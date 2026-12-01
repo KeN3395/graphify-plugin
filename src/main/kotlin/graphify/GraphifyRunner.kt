@@ -23,6 +23,7 @@ internal object GraphifyRunner {
         operation: String,
         data: JsonObject?,
         draftToken: String? = null,
+        onProgress: ((String) -> Unit)? = null,
     ): JsonObject = runInterruptible(Dispatchers.IO) {
         val python = Path.of(settings.pythonPath)
         require(python.isAbsolute && Files.isExecutable(python))
@@ -41,6 +42,8 @@ internal object GraphifyRunner {
                 .redirectInput(input.toFile())
                 .redirectOutput(output.toFile())
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
+            val progress = temp.resolve("progress")
+            if (onProgress != null) builder.command().addAll(listOf("--progress-file", progress.toString()))
             val environment = builder.environment()
             environment.keys.removeIf { it.startsWith("OPENAI_") || it.startsWith("GRAPHIFY_") || it == "PYTHONPATH" }
             if (operation in setOf("update-docs", "test-provider", "provider-models") && settings.providerUrl.isNotBlank()) {
@@ -55,7 +58,20 @@ internal object GraphifyRunner {
             }
             val process = builder.start()
             try {
-                check(process.waitFor(30, TimeUnit.MINUTES)) { "timeout" }
+                if (onProgress == null) {
+                    check(process.waitFor(30, TimeUnit.MINUTES)) { "timeout" }
+                } else {
+                    val started = System.nanoTime()
+                    var lastStage = ""
+                    while (!process.waitFor(250, TimeUnit.MILLISECONDS)) {
+                        check(System.nanoTime() - started < TimeUnit.MINUTES.toNanos(30)) { "timeout" }
+                        val stage = if (Files.exists(progress)) Files.readString(progress) else ""
+                        if (stage.isNotEmpty() && stage != lastStage) {
+                            lastStage = stage
+                            onProgress(stage)
+                        }
+                    }
+                }
                 check(Files.size(output) <= 1_000_000) { "oversized result" }
                 val result = Files.newBufferedReader(output).use { JsonParser.parseReader(it).asJsonObject }
                 check(result["protocol"]?.asInt == 1) { "unknown runner protocol" }

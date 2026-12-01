@@ -105,8 +105,8 @@ class GraphifyLifecycleTest(unittest.TestCase):
             cwd=self.root,
         ).decode().strip()
 
-    def run_operation(self, operation, data=None):
-        return runner.execute(self.root, self.out, operation, data)
+    def run_operation(self, operation, data=None, **kwargs):
+        return runner.execute(self.root, self.out, operation, data, **kwargs)
 
     def test_initialize_only_on_request_and_ignore_the_index(self):
         destination = self.root / ".agents" / "custom-index"
@@ -157,10 +157,12 @@ class GraphifyLifecycleTest(unittest.TestCase):
                 return b"---\nname: graphify\n---\n# Latest Graphify\nSee references/query.md.\n"
             return b"# Reference\n"
 
+        stages = []
         with patch.object(skill_release, "fetch", side_effect=upstream):
             result = self.run_operation("setup-project", {
                 "include_roots": ["src"], "exclude": ["*.png"], "write_rules": True,
-            })
+            }, progress=stages.append)
+            self.assertEqual(stages, ["scope", "index", "skill-check", "skill-download", "rules"])
             self.assertEqual(result["state"], "ok")
             self.assertEqual(result["skill_release"], "v0.9.124")
             self.assertTrue((self.out / "graph.json").is_file())

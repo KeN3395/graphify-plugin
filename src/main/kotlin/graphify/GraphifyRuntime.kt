@@ -15,7 +15,7 @@ internal object GraphifyRuntime {
         "raise SystemExit(version('graphifyy') != '0.9.96')"
     private val pythonProbe = "import sys; raise SystemExit(not ((3, 11, 5) <= sys.version_info < (3, 15)))"
 
-    suspend fun prepare(configured: String): Path = installLock.withLock {
+    suspend fun prepare(configured: String, onProgress: (String) -> Unit = {}): Path = installLock.withLock {
         runInterruptible(Dispatchers.IO) {
             val selected = runCatching { Path.of(configured) }.getOrNull()
             if (selected != null && usable(selected, engineProbe)) return@runInterruptible selected
@@ -41,9 +41,11 @@ internal object GraphifyRuntime {
             val environment = Files.createTempDirectory(storage, "env-")
             val target = environment.resolve("bin/python")
             try {
+                onProgress("Создание окружения Python…")
                 check(run(listOf(python.toString(), "-I", "-m", "venv", environment.toString()), 120)) {
                     "Не удалось создать виртуальное окружение Python."
                 }
+                onProgress("Установка движка Graphify из PyPI…")
                 check(run(listOf(target.toString(), "-I", "-m", "pip", "--isolated", "install",
                     "--index-url", "https://pypi.org/simple", "graphifyy[mcp,openai]==0.9.96"), 600)) {
                     "Не удалось установить Graphify из PyPI. Проверьте доступ к pypi.org."

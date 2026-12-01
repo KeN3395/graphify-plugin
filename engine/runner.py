@@ -562,7 +562,7 @@ def index_settings(root, out, data):
             "rules_written": written, "skill": skill, "scope_changed": bool(data.get("save") and changed)}
 
 
-def execute(root, out, operation, data, keep=5):
+def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
     if operation == "check":
         return check(root, out)
     if operation == "index-settings":
@@ -571,15 +571,20 @@ def execute(root, out, operation, data, keep=5):
         from skill_release import installed_release, release_operation
 
         data = data or {}
+        progress("scope")
         settings = index_settings(root, out, {**data, "save": True, "write_rules": False})
         if settings["state"] != "ok":
             return settings
+        progress("index")
         graph = execute(root, out, "initialize", None, keep)
         if graph["state"] not in ("updated", "partial", "current"):
             return graph
+        progress("skill-check")
         release = release_operation(out, "skill-release", None)
         if release["state"] == "ok" and (release["available"] or not installed_release(out)):
+            progress("skill-download")
             release = release_operation(out, "skill-update", {"release": release["release"]})
+        progress("rules")
         rules = index_settings(root, out, {"prepare_rules": True, "write_rules": data.get("write_rules")})
         if rules["state"] != "ok":
             return rules
@@ -675,7 +680,7 @@ def cancel(*_):
 def log_operation(out, operation, result):
     if not out.is_dir() or operation not in {
         "save-scope", "update-code", "update-docs", "test-provider",
-        "initialize", "rebuild", "remove", "restore", "recluster",
+        "initialize", "rebuild", "remove", "restore", "recluster", "setup-project",
     }:
         return
     try:
@@ -693,11 +698,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=(*OPERATIONS, "capabilities"))
     parser.add_argument("--keep-backups", type=int, choices=range(1, 101), default=5)
+    parser.add_argument("--progress-file", type=Path)
     parser.add_argument("--root", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, cancel)
     out = None
+
+    def report_progress(stage):
+        if args.progress_file is not None:
+            args.progress_file.write_text(stage, encoding="ascii")
+
     try:
         if args.operation == "capabilities":
             from importlib.metadata import PackageNotFoundError
@@ -728,7 +739,7 @@ def main():
             if args.operation not in ("check", "test-provider", "provider-models", "index-settings", "skill-release", "skill-update") and version("graphifyy") != "0.9.96":
                 raise ValueError("unsupported Graphify version")
             with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-                result = execute(root, out, args.operation, data, args.keep_backups)
+                result = execute(root, out, args.operation, data, args.keep_backups, progress=report_progress)
     except (Cancelled, KeyboardInterrupt):
         result = {"state": "cancelled"}
     except Exception as error:

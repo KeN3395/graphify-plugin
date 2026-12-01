@@ -1,5 +1,7 @@
 package graphify
 
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
@@ -48,39 +50,40 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
         val directory = fields.directory.text.trim()
         val sync = fields.writeAutomatically.isSelected
         val request = fields.setupRequest()
-        graphify.prepareRuntime {
-            graphify.setupProject(directory, request) { result ->
-                val state = result["state"]?.asString
-                if (state == "ok") {
-                    settings.indexDirectory = directory
-                    settings.syncAgentRules = sync
-                    settings.markIndexUsed()
-                    val currentSkill = result["skill"]?.asString == "existing"
-                    val release = result["skill_release"]?.takeUnless { it.isJsonNull }?.asString
-                    val skillError = result["skill_error"]?.takeUnless { it.isJsonNull }?.asString
-                    val notes = buildList {
-                        add("Индекс Graphify готов.")
-                        when {
-                            currentSkill -> add("Существующий проектный навык сохранён.")
-                            skillError != null -> add("GitHub недоступен. Используется встроенный навык. " +
-                                "Повторите проверку обновлений из настроек Graphify.")
-                            release != null -> add("Проектный навык: $release.")
-                        }
-                        if (sync) add("Ссылка на инструкции добавлена в AGENTS.md.")
-                        if (result["documents_pending"]?.asBoolean == true)
-                            add("Семантику документов можно обновить отдельно после настройки модели.")
+        graphify.setupProject(directory, request) { result ->
+            val state = result["state"]?.asString
+            if (state == "ok") {
+                settings.indexDirectory = directory
+                settings.syncAgentRules = sync
+                settings.markIndexUsed()
+                val currentSkill = result["skill"]?.asString == "existing"
+                val release = result["skill_release"]?.takeUnless { it.isJsonNull }?.asString
+                val skillError = result["skill_error"]?.takeUnless { it.isJsonNull }?.asString
+                val notes = buildList {
+                    when {
+                        currentSkill -> add("Существующий проектный навык сохранён.")
+                        skillError != null -> add("GitHub недоступен. Используется встроенный навык. " +
+                            "Повторите проверку обновлений из настроек Graphify.")
+                        release != null -> add("Проектный навык: $release.")
                     }
-                    Messages.showInfoMessage(project, notes.joinToString("\n"), "Graphify")
-                } else {
-                    val reason = when {
-                        state == "git-required" -> "Для создания индекса нужен Git-репозиторий с первым коммитом."
-                        state == "dirty" -> "В области индексации есть незакоммиченные изменения."
-                        state == "busy" -> "Индекс занят другой операцией."
-                        result["error"]?.asString == "agents-write" -> "Не удалось записать ссылку в AGENTS.md."
-                        else -> "Проверьте каталог индекса, область сканирования и окружение Graphify."
-                    }
-                    Messages.showErrorDialog(project, reason, "Graphify")
+                    if (sync) add("Ссылка на инструкции добавлена в AGENTS.md.")
+                    if (result["documents_pending"]?.asBoolean == true)
+                        add("Семантику документов можно обновить отдельно после настройки модели.")
                 }
+                NotificationGroupManager.getInstance().getNotificationGroup("Graphify")
+                    .createNotification("Настройка Graphify завершена", notes.joinToString("<br>")
+                        .ifEmpty { "Индекс Graphify готов." }, NotificationType.INFORMATION)
+                    .notify(project)
+            } else {
+                val reason = when {
+                    state == "git-required" -> "Для создания индекса нужен Git-репозиторий с первым коммитом."
+                    state == "dirty" -> "В области индексации есть незакоммиченные изменения."
+                    state == "busy" -> "Индекс занят другой операцией."
+                    result["error"]?.asString == "agents-write" -> "Не удалось записать ссылку в AGENTS.md."
+                    else -> result["detail"]?.takeUnless { it.isJsonNull }?.asString
+                        ?: "Проверьте каталог индекса, область сканирования и окружение Graphify."
+                }
+                Messages.showErrorDialog(project, reason, "Graphify")
             }
         }
     }

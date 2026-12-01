@@ -46,6 +46,7 @@ import java.awt.Font
 import javax.swing.BoxLayout
 import javax.swing.ListSelectionModel
 import javax.swing.JPanel
+import javax.swing.JProgressBar
 
 internal class GraphifyWindow : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
@@ -84,10 +85,27 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             border = JBUI.Borders.empty(12)
             add(setupForm)
         }
+        val setupStage = readOnlyText().apply {
+            columns = 28
+            font = setupTitle.font.deriveFont(Font.PLAIN)
+            isOpaque = false
+            border = JBUI.Borders.empty()
+        }
+        val setupProgress = JProgressBar()
+        val setupProgressScreen = JPanel(GridBagLayout()).apply {
+            border = JBUI.Borders.empty(12)
+            add(panel {
+                row { label("Настройка Graphify").applyToComponent { font = font.deriveFont(Font.BOLD) } }
+                row { cell(setupStage).align(AlignX.FILL).resizableColumn() }
+                row { cell(setupProgress).align(AlignX.FILL).resizableColumn() }
+                row { button("Отменить") { graphify.cancelOperation() } }
+            })
+        }
         val contentLayout = CardLayout()
         val body = JPanel(contentLayout).apply {
             add(tabs, "index")
             add(setupScreen, "setup")
+            add(setupProgressScreen, "setup-progress")
         }
         val operationStatus = JBLabel()
         val progress = AsyncProcessIcon("Graphify").apply {
@@ -167,7 +185,11 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         val status = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             border = JBUI.Borders.empty(6, 8)
-            for (component in listOf(headline, metadata, progress, operationStatus)) {
+            val operationRow = JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+                add(progress, BorderLayout.WEST)
+                add(operationStatus, BorderLayout.CENTER)
+            }
+            for (component in listOf(headline, metadata, operationRow)) {
                 component.alignmentX = java.awt.Component.LEFT_ALIGNMENT
                 add(component)
             }
@@ -192,20 +214,28 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 Triple(snapshot, busy, message)
             }.collect { (snapshot, busy, message) ->
                 val setup = snapshot.action == IndexAction.SETUP
-                contentLayout.show(body, if (setup) "setup" else "index")
+                val settingUp = setup && busy
+                contentLayout.show(body, when {
+                    settingUp -> "setup-progress"
+                    setup -> "setup"
+                    else -> "index"
+                })
+                setupProgress.isIndeterminate = settingUp
+                if (settingUp) replaceText(setupStage, message)
                 setupTitle.text = if (snapshot.indexSeen) "Индекс Graphify отсутствует" else "Graphify ещё не настроен"
                 setupButton.isEnabled = !busy
                 headline.isVisible = !setup
                 headline.text = snapshot.status.lineSequence().first()
                 replaceText(metadata, snapshot.status.substringAfter('\n', ""))
                 metadata.isVisible = !setup && metadata.text.isNotBlank()
-                if (progress.isVisible != busy) {
-                    progress.isVisible = busy
-                    if (busy) progress.resume() else progress.suspend()
+                val showSpinner = busy && !settingUp
+                if (progress.isVisible != showSpinner) {
+                    progress.isVisible = showSpinner
+                    if (showSpinner) progress.resume() else progress.suspend()
                 }
                 operationStatus.text = message.lineSequence().firstOrNull().orEmpty()
                 operationStatus.isVisible = message.isNotBlank()
-                status.isVisible = !setup || busy || operationStatus.isVisible
+                status.isVisible = !settingUp && (!setup || operationStatus.isVisible)
                 replaceText(report, snapshot.report.ifEmpty { "Отчёт отсутствует." })
                 replaceText(log, snapshot.log.ifEmpty { "Журнал отсутствует." })
                 toolbar.updateActionsImmediately()

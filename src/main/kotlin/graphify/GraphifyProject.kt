@@ -25,6 +25,7 @@ import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.openapi.wm.ToolWindowManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -170,15 +171,61 @@ internal class GraphifyProject(private val project: Project, private val scope: 
 
     fun setupProject(directory: String, request: JsonObject, completed: (JsonObject) -> Unit) {
         if (operationJob?.isCompleted == false || operationRunning.value) return
+        val root = project.basePath?.let(Path::of)
+        val relative = relativeIndexPath(directory)
+        if (!project.isTrusted() || root == null || relative == null) {
+            Messages.showErrorDialog(project, "Настройка Graphify доступна в доверенном проекте.", "Graphify")
+            return
+        }
+        val settings = project.service<GraphifySettings>()
+        operationText.value = "Проверка окружения Python…"
         operationRunning.value = true
-        operationText.value = "Создаю индекс и устанавливаю навык Graphify…"
-        ToolWindowManager.getInstance(project).getToolWindow("Graphify")?.activate(null)
-        configureIndex(directory, request, "setup-project") { result ->
-            operationRunning.value = false
+        val job = scope.launch(Dispatchers.EDT, start = CoroutineStart.LAZY) {
+            val currentJob = kotlin.coroutines.coroutineContext[Job]
+            fun showStage(message: String) {
+                scope.launch(Dispatchers.EDT) {
+                    if (operationJob == currentJob && operationRunning.value) operationText.value = message
+                }
+            }
+            val result = try {
+                settings.pythonPath = GraphifyRuntime.prepare(settings.pythonPath, ::showStage).toString()
+                operationText.value = "Сохранение области индексации…"
+                GraphifyRunner.execute(project, root, root.resolve(relative), settings.state, "setup-project", request,
+                    onProgress = { stage ->
+                        val message = when (stage) {
+                            "scope" -> "Сохранение области индексации…"
+                            "index" -> "Построение локального индекса кода…"
+                            "skill-check" -> "Проверка версии навыка на GitHub…"
+                            "skill-download" -> "Загрузка файлов навыка с GitHub…"
+                            "rules" -> "Установка навыка и запись инструкций…"
+                            else -> null
+                        }
+                        if (message != null) showStage(message)
+                    })
+            } catch (error: CancellationException) {
+                operationText.value = "Настройка отменена."
+                throw error
+            } catch (error: Exception) {
+                JsonObject().apply {
+                    addProperty("state", "failed")
+                    val message = when {
+                        error.message == "timeout" -> "Истекло время ожидания. ${operationText.value}"
+                        error is IllegalStateException -> error.message
+                        else -> null
+                    }
+                    addProperty("detail", message)
+                }
+            } finally {
+                operationRunning.value = false
+                refreshNow()
+            }
             operationText.value = if (result["state"]?.asString == "ok") "Настройка завершена."
             else "Настройка Graphify требует внимания."
             completed(result)
         }
+        operationJob = job
+        job.start()
+        ToolWindowManager.getInstance(project).getToolWindow("Graphify")?.activate(null)
     }
 
     private var skillCheckRunning = false
