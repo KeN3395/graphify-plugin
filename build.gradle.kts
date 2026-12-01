@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "graphify"
-version = "0.4.8"
+version = "0.4.9"
 
 repositories {
     mavenCentral()
@@ -30,5 +30,5 @@ intellijPlatform {
 }
 
 tasks.processResources {
-    from("engine") { include("status.py", "runner.py", "provider.py", "agent_rules.py"); into("engine") }
+    from("engine") { include("status.py", "runner.py", "provider.py", "agent_rules.py", "graphify_skill.md", "skill_release.py"); into("engine") }
 }

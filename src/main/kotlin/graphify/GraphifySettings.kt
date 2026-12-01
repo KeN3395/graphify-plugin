@@ -41,6 +41,8 @@ internal class GraphifySettings :
         val onboardingEnabled: Boolean = true,
         val indexUsedBefore: Boolean = false,
         val syncAgentRules: Boolean = false,
+        val skillUpdateChecks: Boolean = true,
+        val lastSkillCheck: Long = 0,
     )
 
     var indexDirectory: String
@@ -87,6 +89,14 @@ internal class GraphifySettings :
         get() = state.syncAgentRules
         set(value) { updateState { it.copy(syncAgentRules = value) } }
 
+    var skillUpdateChecks: Boolean
+        get() = state.skillUpdateChecks
+        set(value) { updateState { it.copy(skillUpdateChecks = value) } }
+
+    var lastSkillCheck: Long
+        get() = state.lastSkillCheck
+        set(value) { updateState { it.copy(lastSkillCheck = value) } }
+
     fun markIndexUsed() {
         if (!state.indexUsedBefore) updateState { it.copy(indexUsedBefore = true) }
     }
@@ -109,6 +119,7 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
         val settings = project.service<GraphifySettings>()
         val graphify = project.service<GraphifyProject>()
         val indexFields = GraphifyIndexFields(project, graphify, settings.indexDirectory)
+        val pythonField = com.intellij.ui.components.JBTextField(32)
         var token: javax.swing.JPasswordField? = null
         val urlField = com.intellij.ui.components.JBTextField(28)
         val modelField = com.intellij.openapi.ui.ComboBox<String>().apply { isEditable = true }
@@ -178,6 +189,10 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
         return panel {
             group("Индекс проекта и правила для агентов") {
                 indexFields.rows(this)
+                row {
+                    checkBox("Проверять обновления навыка на GitHub").bindSelected(settings::skillUpdateChecks)
+                }
+                row { button("Проверить обновления навыка") { graphify.checkSkillRelease() } }
             }
             row {
                 checkBox("Уведомлять, когда граф требует обновления")
@@ -201,7 +216,7 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
             }
             group("Локальный исполнитель") {
                 row("Python с Graphify:") {
-                    textField().bindText(settings::pythonPath)
+                    cell(pythonField).bindText(settings::pythonPath)
                         .comment("Абсолютный путь к Python с graphifyy 0.9.96.")
                         .validationOnApply {
                             if (runCatching { Path.of(it.text.trim()).isAbsolute }.getOrDefault(false)) null
@@ -209,6 +224,15 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                         }
                 }
                 row {
+                    button("Подготовить окружение") {
+                        if (Messages.showYesNoDialog(
+                                project, "При необходимости установить Graphify из PyPI в отдельное окружение?",
+                                "Graphify", null
+                            ) == Messages.YES) graphify.prepareRuntime {
+                            pythonField.text = settings.pythonPath
+                            Messages.showInfoMessage(project, "Окружение Graphify готово.", "Graphify")
+                        }
+                    }
                     button("Мастер окружения") {
                         graphify.run("capabilities", resultAction = { showEnvironmentWizard(project, it) })
                     }.comment("Проверяет сохранённый путь к Python и предлагает команду установки компонентов.")

@@ -20,7 +20,7 @@ from status import check, git, git_pathspec, visible_changes, working_changes
 
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "graph.json")
-OPERATIONS = ("check", "scope", "save-scope", "index-settings", "update-code", "update-docs",
+OPERATIONS = ("check", "scope", "save-scope", "index-settings", "skill-release", "skill-update", "update-code", "update-docs",
               "test-provider", "provider-models", "backups", "prune-backups", "initialize", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
 
 
@@ -506,7 +506,7 @@ def ensure_index_ignored(out):
 
 
 def index_settings(root, out, data):
-    from agent_rules import render, render_pointer, write_index_rules, write_rules
+    from agent_rules import install_skill, render, render_pointer, write_index_rules, write_rules
 
     scope_file = out / "scope.json"
     if scope_file.is_symlink():
@@ -523,8 +523,9 @@ def index_settings(root, out, data):
     if any("\n" in path or "\r" in path for path in paths):
         raise ValueError("invalid index path")
     block = render_pointer(root, out)
-    guide = render(root, out, paths, patterns)
+    guide = render(root, out, paths, patterns, sys.executable)
     changed = paths != old_paths or patterns != old_patterns
+    skill = None
     if data.get("save") or data.get("write_rules") or data.get("prepare_rules"):
         from graphify.watch import _rebuild_lock
 
@@ -546,10 +547,11 @@ def index_settings(root, out, data):
                 if scope_file.is_file():
                     current_scope = json.loads(scope_file.read_text(encoding="utf-8"))
                     current_paths = scope_paths(root, current_scope["include_roots"], require_existing=False)
-                    guide = render(root, out, current_paths, current_scope.get("exclude", []))
+                    guide = render(root, out, current_paths, current_scope.get("exclude", []), sys.executable)
                 else:
-                    guide = render(root, out, ["."], [])
+                    guide = render(root, out, ["."], [], sys.executable)
             write_index_rules(out, guide)
+            skill = install_skill(root, out)
     written = False
     if data.get("write_rules"):
         try:
@@ -557,7 +559,7 @@ def index_settings(root, out, data):
         except (OSError, ValueError):
             return {"state": "failed", "error": "agents-write", "scope_saved": bool(data.get("save") and changed)}
     return {"state": "ok", "include_roots": paths, "exclude": patterns, "rules": block,
-            "rules_written": written, "scope_changed": bool(data.get("save") and changed)}
+            "rules_written": written, "skill": skill, "scope_changed": bool(data.get("save") and changed)}
 
 
 def execute(root, out, operation, data, keep=5):
@@ -565,6 +567,14 @@ def execute(root, out, operation, data, keep=5):
         return check(root, out)
     if operation == "index-settings":
         return index_settings(root, out, data)
+    if operation in ("skill-release", "skill-update"):
+        from skill_release import release_operation
+        result = release_operation(out, operation, data)
+        if operation == "skill-update" and result["state"] == "ok":
+            prepared = index_settings(root, out, {"prepare_rules": True})
+            if prepared["state"] != "ok":
+                return prepared
+        return result
     if not out.is_dir():
         if operation == "backups":
             return {"state": "ok", "backups": []}
@@ -696,8 +706,8 @@ def main():
                 raise ValueError("index must use a dedicated directory")
             out = destination
             os.environ["GRAPHIFY_OUT"] = str(out)
-            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "index-settings", "nodes", "navigate", "export", "restore") and not sys.stdin.isatty() else None
-            if args.operation not in ("check", "test-provider", "provider-models", "index-settings") and version("graphifyy") != "0.9.96":
+            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "index-settings", "skill-update", "nodes", "navigate", "export", "restore") and not sys.stdin.isatty() else None
+            if args.operation not in ("check", "test-provider", "provider-models", "index-settings", "skill-release", "skill-update") and version("graphifyy") != "0.9.96":
                 raise ValueError("unsupported Graphify version")
             with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
                 result = execute(root, out, args.operation, data, args.keep_backups)

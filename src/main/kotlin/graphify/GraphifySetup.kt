@@ -10,7 +10,7 @@ import com.intellij.ui.dsl.builder.panel
 internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
     val settings = project.service<GraphifySettings>()
     val fields = GraphifyIndexFields(project, graphify, settings.indexDirectory)
-    fields.writeAutomatically.isSelected = settings.syncAgentRules
+    fields.writeAutomatically.isSelected = settings.syncAgentRules || !settings.state.indexUsedBefore
     fields.reset()
     val skip = JBCheckBox("Не показывать снова", !settings.onboardingEnabled)
     val dialog = object : DialogWrapper(project) {
@@ -22,6 +22,10 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
         }
 
         override fun createCenterPanel() = panel {
+            row {
+                comment("Мастер подготовит Graphify и проектный навык для агентов. " +
+                    "Если Graphify ещё не установлен, плагин загрузит его из PyPI в отдельное окружение.")
+            }
             fields.rows(this)
             row { cell(skip) }
         }
@@ -38,10 +42,13 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
     if (accepted) {
         val directory = fields.directory.text.trim()
         val sync = fields.writeAutomatically.isSelected
-        fields.apply {
-            settings.indexDirectory = directory
-            settings.syncAgentRules = sync
-            graphify.run("initialize")
+        graphify.prepareRuntime {
+            fields.apply {
+                settings.indexDirectory = directory
+                settings.syncAgentRules = sync
+                graphify.run("initialize")
+                graphify.checkSkillRelease(interactive = false)
+            }
         }
     }
 }

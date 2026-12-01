@@ -28,7 +28,7 @@ internal object GraphifyRunner {
         require(python.isAbsolute && Files.isExecutable(python))
         val temp = Files.createTempDirectory("graphify-runner-")
         try {
-            for (name in listOf("runner.py", "status.py", "provider.py", "agent_rules.py")) {
+            for (name in listOf("runner.py", "status.py", "provider.py", "agent_rules.py", "graphify_skill.md", "skill_release.py")) {
                 javaClass.getResourceAsStream("/engine/$name")!!.use { Files.copy(it, temp.resolve(name)) }
             }
             val output = temp.resolve("result.json")

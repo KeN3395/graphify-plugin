@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 
 RULES_FILE = "AGENT_RULES.md"
+SKILL_MARKER = "<!-- graphify-plugin:project-skill -->"
 
 START = "<!-- graphify:managed:start -->"
 END = "<!-- graphify:managed:end -->"
@@ -22,14 +23,20 @@ def code(value):
             else f"{fence}{value}{fence}")
 
 
-def render(root, out, paths, exclusions):
+def render(root, out, paths, exclusions, python=None):
     folder = out.relative_to(root)
     graph = folder / "graph.json"
     report = folder / "GRAPH_REPORT.md"
     roots = ", ".join(code(path) for path in paths)
     patterns = ", ".join(code(pattern) for pattern in exclusions) or "none configured"
-    command = 'graphify query "<question>" --graph ' + shlex.quote(str(graph))
-    return "\n".join((
+    cli = shlex.quote(python) + " -m graphify" if python else "graphify"
+    command = cli + ' query "<question>" --graph ' + shlex.quote(str(graph))
+    from skill_release import installed_release
+    release = installed_release(out)
+    upstream = (f"- Optional upstream reference: [Graphify {release}](upstream-skill/{release}/SKILL.md). "
+                "Use its query guidance with the paths above and check command availability in the installed engine."
+                if release else None)
+    return "\n".join(line for line in (
         "# Graphify project instructions",
         "",
         f"- Read {code(report)} for an overview. Query {code(graph)} from the repository root.",
@@ -38,7 +45,8 @@ def render(root, out, paths, exclusions):
         f"- Treat {code(folder / 'scope.json')} as the scanning configuration when present.",
         "- Use the graph to locate relevant sources and verify behavioral claims in the original files. The index is a snapshot.",
         "- Refresh the index through the Graphify tool window in PhpStorm. In an automation session, use the existing index for queries.",
-    ))
+        upstream,
+    ) if line is not None)
 
 
 def render_pointer(root, out):
@@ -46,6 +54,29 @@ def render_pointer(root, out):
     return "\n".join((START, "## Graphify", "",
                        f"- Before working in this project, read and follow [the Graphify instructions]({path}).",
                        END))
+
+
+def install_skill(root, out):
+    folder = root / ".agents" / "skills" / "graphify"
+    if any(path.is_symlink() for path in (root / ".agents", folder.parent, folder)):
+        return "existing"
+    file = folder / "SKILL.md"
+    if file.is_symlink() or (file.exists() and not file.is_file()):
+        return "existing"
+    current = file.read_text(encoding="utf-8") if file.is_file() else ""
+    if file.exists() and SKILL_MARKER not in current.splitlines():
+        return "existing"
+    template = Path(__file__).with_name("graphify_skill.md").read_text(encoding="utf-8")
+    relative = os.path.relpath(out / RULES_FILE, folder)
+    content = template.replace("@RULES_LINK@", quote(Path(relative).as_posix(), safe="/"))
+    if content == current:
+        return "current"
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".graphify-skill-", dir=folder) as temp:
+        target = Path(temp) / "SKILL.md"
+        target.write_text(content, encoding="utf-8")
+        os.replace(target, file)
+    return "updated" if current else "installed"
 
 
 def write_index_rules(out, content):

@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agent_rules import START, END, render, render_pointer, write_index_rules, write_rules
+from agent_rules import START, END, install_skill, render, render_pointer, write_index_rules, write_rules
 
 
 class AgentRulesTest(unittest.TestCase):
@@ -48,3 +48,22 @@ class AgentRulesTest(unittest.TestCase):
             self.assertIn("Index roots: `src`, `docs`", (out / "AGENT_RULES.md").read_text())
             self.assertIn("AGENT_RULES.md", (root / "AGENTS.md").read_text())
             self.assertNotIn("*.png", (root / "AGENTS.md").read_text())
+
+    def test_installs_project_skill_and_updates_managed_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = root / ".agents/skills/graphify/SKILL.md"
+            self.assertEqual(install_skill(root, root / ".agents/graphify"), "installed")
+            self.assertIn("../../graphify/AGENT_RULES.md", skill.read_text())
+            self.assertEqual(install_skill(root, root / "index with spaces"), "updated")
+            self.assertIn("../../../index%20with%20spaces/AGENT_RULES.md", skill.read_text())
+            self.assertEqual(install_skill(root, root / "index with spaces"), "current")
+
+    def test_existing_custom_skill_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = root / ".agents/skills/graphify/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("Existing skill")
+            self.assertEqual(install_skill(root, root / ".agents/graphify"), "existing")
+            self.assertEqual(skill.read_text(), "Existing skill")

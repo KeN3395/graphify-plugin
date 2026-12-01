@@ -123,7 +123,31 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         }
     }
 
-    fun configureIndex(directory: String, data: JsonObject, completed: (JsonObject) -> Unit) {
+    fun prepareRuntime(onReady: () -> Unit) {
+        if (!project.isTrusted()) {
+            Messages.showErrorDialog(project, "Настройка Graphify доступна в доверенном проекте.", "Graphify")
+            return
+        }
+        val settings = project.service<GraphifySettings>()
+        operationText.value = "Проверяю окружение Graphify…"
+        scope.launch(Dispatchers.EDT) {
+            try {
+                settings.pythonPath = GraphifyRuntime.prepare(settings.pythonPath).toString()
+                operationText.value = "Окружение Graphify готово."
+                onReady()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val message = (error as? IllegalStateException)?.message
+                    ?: "Не удалось подготовить окружение Graphify."
+                operationText.value = message
+                Messages.showErrorDialog(project, message, "Graphify")
+            }
+        }
+    }
+
+    fun configureIndex(directory: String, data: JsonObject, operation: String = "index-settings",
+                       completed: (JsonObject) -> Unit) {
         val root = project.basePath?.let(Path::of)
         val relative = relativeIndexPath(directory)
         if (!project.isTrusted() || root == null || relative == null) {
@@ -133,15 +157,76 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         val config = project.service<GraphifySettings>().state
         scope.launch(Dispatchers.EDT) {
             val result = try {
-                GraphifyRunner.execute(project, root, root.resolve(relative), config, "index-settings", data)
+                GraphifyRunner.execute(project, root, root.resolve(relative), config, operation, data)
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
                 JsonObject().apply { addProperty("state", "failed") }
             }
             completed(result)
-            refreshNow()
+            if (operation != "skill-release") refreshNow()
         }
+    }
+
+    private var skillCheckRunning = false
+
+    fun checkSkillRelease(interactive: Boolean = true) {
+        if (!project.isTrusted() || skillCheckRunning) return
+        val settings = project.service<GraphifySettings>()
+        val now = System.currentTimeMillis()
+        if (!interactive && (!settings.skillUpdateChecks || now - settings.lastSkillCheck < 86_400_000L)) return
+        skillCheckRunning = true
+        val directory = settings.indexDirectory
+        configureIndex(directory, JsonObject(), "skill-release") { result ->
+            skillCheckRunning = false
+            if (settings.indexDirectory != directory) return@configureIndex
+            if (result["state"]?.asString != "ok") {
+                if (interactive) Messages.showInfoMessage(project, skillReleaseError(result), "Graphify")
+                return@configureIndex
+            }
+            settings.lastSkillCheck = now
+            val release = result["release"].asString
+            if (!result["available"].asBoolean) {
+                if (interactive) Messages.showInfoMessage(project, "Навык Graphify актуален ($release).", "Graphify")
+                return@configureIndex
+            }
+            val message = "Доступны материалы навыка Graphify $release."
+            if (interactive) {
+                if (Messages.showYesNoDialog(
+                        project, "$message Загрузить из публичного репозитория Graphify?",
+                        "Graphify", null
+                    ) == Messages.YES) updateSkill(directory, release)
+            } else {
+                NotificationGroupManager.getInstance().getNotificationGroup("Graphify")
+                    .createNotification("Обновление навыка Graphify", message, NotificationType.INFORMATION)
+                    .addAction(NotificationAction.createSimpleExpiring("Обновить навык") {
+                        updateSkill(directory, release)
+                    }).notify(project)
+            }
+        }
+    }
+
+    private fun updateSkill(directory: String, release: String) {
+        if (directory != project.service<GraphifySettings>().indexDirectory) {
+            Messages.showInfoMessage(project, "Каталог индекса изменился. Проверьте обновления ещё раз.", "Graphify")
+            return
+        }
+        val data = JsonObject().apply { addProperty("release", release) }
+        configureIndex(directory, data, "skill-update") { result ->
+            if (result["state"]?.asString == "ok") {
+                Messages.showInfoMessage(project, "Материалы навыка обновлены до $release.", "Graphify")
+            } else Messages.showErrorDialog(project, skillReleaseError(result), "Graphify")
+        }
+    }
+
+    private fun skillReleaseError(result: JsonObject): String = when {
+        result["state"]?.asString == "unconfigured" ->
+            "Сначала подготовьте инструкции для агентов в настройках Graphify."
+        result["error"]?.asString == "github-http" ->
+            "GitHub вернул HTTP ${result["http_status"].asInt}."
+        result["error"]?.asString == "github-network" ->
+            "Не удалось подключиться к публичному репозиторию Graphify."
+        else -> "Не удалось получить материалы навыка. Проверьте окружение и доступ к GitHub."
     }
 
     fun cancelOperation() { operationJob?.cancel() }
@@ -205,6 +290,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     }
 
     fun start() {
+        scope.launch(Dispatchers.EDT) { checkSkillRelease(interactive = false) }
         project.messageBus.connect().subscribe(VirtualFileManager.VFS_CHANGES, object : BulkFileListener {
             override fun after(events: List<VFileEvent>) {
                 val root = project.basePath?.let(Path::of) ?: return
