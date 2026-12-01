@@ -9,19 +9,16 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.options.BoundConfigurable
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogPanel
-import com.intellij.icons.AllIcons
 import com.intellij.openapi.ui.Messages
 import com.intellij.ui.DocumentAdapter
-import com.intellij.ui.JBColor
+import com.intellij.ui.EditorNotificationPanel
+import com.intellij.ui.InlineBanner
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.panel
-import com.intellij.util.ui.JBUI
-import java.awt.BorderLayout
 import java.awt.Font
 import java.net.URI
-import javax.swing.JPanel
 import javax.swing.event.DocumentEvent
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
@@ -110,30 +107,10 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
         val urlField = com.intellij.ui.components.JBTextField(28)
         val modelField = com.intellij.openapi.ui.ComboBox<String>().apply { isEditable = true }
         val keyStatus = com.intellij.ui.components.JBLabel()
-        val feedback = com.intellij.ui.components.JBTextArea().apply {
-            isEditable = false
-            isOpaque = false
-            lineWrap = true
-            wrapStyleWord = true
-            rows = 2
-        }
-        val feedbackIcon = com.intellij.ui.components.JBLabel().apply {
-            verticalAlignment = javax.swing.SwingConstants.TOP
-            border = JBUI.Borders.emptyTop(2)
-        }
-        val feedbackPanel = JPanel(BorderLayout(JBUI.scale(9), 0)).apply {
-            border = JBUI.Borders.empty(8, 10)
-            add(feedbackIcon, BorderLayout.WEST)
-            add(feedback, BorderLayout.CENTER)
-            isVisible = false
-        }
+        val feedbackPanel = InlineBanner("").apply { isVisible = false }
         fun showFeedback(message: String, error: Boolean = false) {
-            feedbackPanel.background = if (error)
-                JBColor.namedColor("ValidationTooltip.errorBackground", JBColor(0xFFF0EF, 0x482C31))
-            else JBColor.namedColor("Notification.background", JBColor(0xEBF4FF, 0x243947))
-            feedbackIcon.icon = if (error) AllIcons.General.Error else AllIcons.General.Information
-            feedback.text = message
-            feedback.caretPosition = 0
+            feedbackPanel.status = if (error) EditorNotificationPanel.Status.Error else EditorNotificationPanel.Status.Info
+            feedbackPanel.setMessage(message)
             feedbackPanel.isVisible = true
         }
         fun refreshKeyStatus() {

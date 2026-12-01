@@ -14,15 +14,23 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ide.CopyPasteManager
 import java.awt.datatransfer.StringSelection
 import com.intellij.openapi.options.ShowSettingsUtil
+import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBList
+import com.intellij.ui.components.JBTextField
 import com.intellij.ui.components.JBTabbedPane
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.content.ContentFactory
+import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.Align
+import com.intellij.ui.dsl.builder.panel
+import com.intellij.util.ui.AsyncProcessIcon
 import com.intellij.util.ui.JBUI
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,11 +42,6 @@ import com.intellij.openapi.application.EDT
 import java.awt.BorderLayout
 import java.awt.Font
 import javax.swing.BoxLayout
-import javax.swing.JProgressBar
-import javax.swing.JLabel
-import javax.swing.JComboBox
-import javax.swing.JTextField
-import javax.swing.JList
 import javax.swing.ListSelectionModel
 import javax.swing.JPanel
 
@@ -58,7 +61,10 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             addTab("Журнал", JBScrollPane(log))
         }
         val operationStatus = JBLabel()
-        val progress = JProgressBar().apply { isIndeterminate = true; isVisible = false }
+        val progress = AsyncProcessIcon("Graphify").apply {
+            suspend()
+            isVisible = false
+        }
         val primary = object : DumbAwareAction(IndexAction.UPDATE.label, null, AllIcons.Actions.Refresh) {
             override fun getActionUpdateThread() = ActionUpdateThread.EDT
             override fun displayTextInToolbar() = true
@@ -144,7 +150,10 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         toolbar.targetComponent = panel
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
         val content = ContentFactory.getInstance().createContent(panel, "", false)
-        content.setDisposer { scope.cancel() }
+        content.setDisposer {
+            scope.cancel()
+            Disposer.dispose(progress)
+        }
         toolWindow.contentManager.addContent(content)
         scope.launch {
             combine(graphify.state, graphify.busy, graphify.operationStatus) { snapshot, busy, message ->
@@ -153,7 +162,10 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 headline.text = snapshot.status.lineSequence().first()
                 replaceText(metadata, snapshot.status.substringAfter('\n', ""))
                 metadata.isVisible = metadata.text.isNotBlank()
-                progress.isVisible = busy
+                if (progress.isVisible != busy) {
+                    progress.isVisible = busy
+                    if (busy) progress.resume() else progress.suspend()
+                }
                 operationStatus.text = message.lineSequence().firstOrNull().orEmpty()
                 operationStatus.isVisible = message.isNotBlank()
                 replaceText(report, snapshot.report.ifEmpty { "Отчёт отсутствует." })
@@ -179,7 +191,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             val scope = if (backup["scope_matches"].asBoolean) "область совпадает" else "область отличается"
             "$time · $commit · узлов ${backup["nodes"].asInt} · $scope · soo-deep ${backup["soo_deep_nodes"].asInt}"
         }
-        val list = JList(labels.toTypedArray()).apply {
+        val list = JBList(labels.toTypedArray()).apply {
             selectionMode = ListSelectionModel.SINGLE_SELECTION
             selectedIndex = 0
         }
@@ -218,7 +230,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             val group = node["community_name"].takeUnless { it == null || it.isJsonNull }?.asString.orEmpty()
             "$name · $group"
         }
-        val list = JList(items.toTypedArray()).apply {
+        val list = JBList(items.toTypedArray()).apply {
             selectionMode = ListSelectionModel.SINGLE_SELECTION
             if (nodes.isNotEmpty()) selectedIndex = 0
         }
@@ -243,23 +255,24 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
     private fun showQuery(project: Project, graphify: GraphifyProject) {
         val kinds = linkedMapOf("Поиск по графу" to "query", "Связи узла" to "explain",
             "Обратные зависимости" to "affected", "Путь между узлами" to "path", "Диагностика" to "diagnose")
-        val kind = JComboBox(kinds.keys.toTypedArray())
-        val first = JTextField(40)
-        val second = JTextField(40)
+        val kind = ComboBox(kinds.keys.toTypedArray())
+        val first = JBTextField(35)
+        val second = JBTextField(35)
         val dialog = object : DialogWrapper(project) {
             init {
                 title = "Запрос к графу"
                 init()
             }
 
-            override fun createCenterPanel() = JPanel().apply {
-                layout = javax.swing.BoxLayout(this, javax.swing.BoxLayout.Y_AXIS)
-                add(kind)
-                add(JLabel("Запрос или начальный узел").apply { labelFor = first })
-                add(first)
-                add(JLabel("Конечный узел для поиска пути").apply { labelFor = second })
-                add(second)
+            override fun createCenterPanel() = panel {
+                row("Действие:") { cell(kind).align(AlignX.FILL).resizableColumn() }
+                row("Запрос или начальный узел:") { cell(first).align(AlignX.FILL).resizableColumn() }
+                row("Конечный узел:") {
+                    cell(second).align(AlignX.FILL).resizableColumn().comment("Для поиска пути между узлами.")
+                }
             }
+
+            override fun getPreferredFocusedComponent() = first
         }
         if (dialog.showAndGet()) graphify.run("navigate", JsonObject().apply {
             addProperty("kind", kinds[kind.selectedItem as String])
@@ -311,15 +324,24 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 title = "Область индексации Graphify"
                 init()
             }
-            override fun createCenterPanel() = JPanel().apply {
-                layout = javax.swing.BoxLayout(this, javax.swing.BoxLayout.Y_AXIS)
-                add(JLabel("Каталоги относительно корня, по одному на строку").apply { labelFor = include })
-                add(JBScrollPane(include))
-                add(JLabel("Шаблоны исключений, по одному на строку").apply { labelFor = exclude })
-                add(JBScrollPane(exclude))
-                add(JLabel("Текущая область · файлов: ${result["count"].asInt}"))
-                add(JBScrollPane(preview))
+            override fun createCenterPanel() = panel {
+                row { label("Каталоги относительно корня") }
+                row {
+                    cell(JBScrollPane(include)).align(AlignX.FILL).resizableColumn()
+                        .comment("По одному каталогу на строку.")
+                }
+                row { label("Шаблоны исключений") }
+                row {
+                    cell(JBScrollPane(exclude)).align(AlignX.FILL).resizableColumn()
+                        .comment("По одному шаблону на строку.")
+                }
+                row { label("Текущая область · файлов: ${result["count"].asInt}") }
+                row {
+                    cell(JBScrollPane(preview)).align(Align.FILL).resizableColumn()
+                }.resizableRow()
             }
+
+            override fun getPreferredFocusedComponent() = include
         }
         if (dialog.showAndGet()) {
             fun lines(text: String) = JsonArray().apply {
