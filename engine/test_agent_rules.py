@@ -67,3 +67,15 @@ class AgentRulesTest(unittest.TestCase):
             skill.write_text("Existing skill")
             self.assertEqual(install_skill(root, root / ".agents/graphify"), "existing")
             self.assertEqual(skill.read_text(), "Existing skill")
+
+    def test_regeneration_links_optional_project_rules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out = root / ".agents" / "graphify"
+            out.mkdir(parents=True)
+            rules = out / "PROJECT_RULES.md"
+            rules.write_text("Keep soo-deep metadata.")
+            guide = render(root, out, ["src"], [])
+            self.assertIn("(PROJECT_RULES.md)", guide)
+            write_index_rules(out, guide)
+            self.assertEqual(rules.read_text(), "Keep soo-deep metadata.")

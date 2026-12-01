@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 
 RULES_FILE = "AGENT_RULES.md"
+PROJECT_RULES_FILE = "PROJECT_RULES.md"
 SKILL_MARKER = "<!-- graphify-plugin:project-skill -->"
 
 START = "<!-- graphify:managed:start -->"
@@ -36,6 +37,9 @@ def render(root, out, paths, exclusions, python=None):
     upstream = (f"- Optional upstream reference: [Graphify {release}](upstream-skill/{release}/SKILL.md). "
                 "Use its query guidance with the paths above and check command availability in the installed engine."
                 if release else None)
+    local_rules = out / PROJECT_RULES_FILE
+    local_reference = ("- Follow [the project-specific Graphify rules](PROJECT_RULES.md) before applying "
+                       "upstream workflows." if local_rules.is_file() and not local_rules.is_symlink() else None)
     return "\n".join(line for line in (
         "# Graphify project instructions",
         "",
@@ -45,6 +49,7 @@ def render(root, out, paths, exclusions, python=None):
         f"- Treat {code(folder / 'scope.json')} as the scanning configuration when present.",
         "- Use the graph to locate relevant sources and verify behavioral claims in the original files. The index is a snapshot.",
         "- Refresh the index through the Graphify tool window in PhpStorm. In an automation session, use the existing index for queries.",
+        local_reference,
         upstream,
     ) if line is not None)
 
