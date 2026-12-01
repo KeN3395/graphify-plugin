@@ -40,6 +40,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.combine
 import com.intellij.openapi.application.EDT
 import java.awt.BorderLayout
+import java.awt.CardLayout
+import java.awt.GridBagLayout
 import java.awt.Font
 import javax.swing.BoxLayout
 import javax.swing.ListSelectionModel
@@ -60,6 +62,33 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             addTab("Отчёт", JBScrollPane(report))
             addTab("Журнал", JBScrollPane(log))
         }
+        val setupTitle = JBLabel("Graphify ещё не настроен").apply { font = font.deriveFont(Font.BOLD) }
+        val setupText = readOnlyText().apply {
+            text = "Мастер предложит выбрать папки проекта, создаст индекс и установит навык для агента."
+            columns = 26
+            font = setupTitle.font.deriveFont(Font.PLAIN)
+            isOpaque = false
+            border = JBUI.Borders.empty()
+        }
+        lateinit var setupButton: javax.swing.JButton
+        val setupForm = panel {
+            row { cell(setupTitle) }
+            row { cell(setupText).align(AlignX.FILL).resizableColumn() }
+            row {
+                setupButton = button("Открыть мастер настройки") {
+                    graphify.runIndexAction(IndexAction.SETUP)
+                }.component
+            }
+        }
+        val setupScreen = JPanel(GridBagLayout()).apply {
+            border = JBUI.Borders.empty(12)
+            add(setupForm)
+        }
+        val contentLayout = CardLayout()
+        val body = JPanel(contentLayout).apply {
+            add(tabs, "index")
+            add(setupScreen, "setup")
+        }
         val operationStatus = JBLabel()
         val progress = AsyncProcessIcon("Graphify").apply {
             suspend()
@@ -75,6 +104,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 event.presentation.description = if (snapshot.action == IndexAction.UPDATE)
                     "Обработать файлы кода, изменившиеся с последнего обновления индекса."
                 else snapshot.status.lineSequence().first()
+                event.presentation.isVisible = snapshot.action != IndexAction.SETUP
                 event.presentation.isEnabled = snapshot.action != null && !graphify.busy.value
             }
 
@@ -125,7 +155,9 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         val openGraph = object : DumbAwareAction("Открыть граф", null, AllIcons.Ide.External_link_arrow) {
             override fun getActionUpdateThread() = ActionUpdateThread.EDT
             override fun update(event: AnActionEvent) {
-                event.presentation.isEnabled = graphify.state.value.indexSeen
+                val snapshot = graphify.state.value
+                event.presentation.isVisible = snapshot.action != IndexAction.SETUP
+                event.presentation.isEnabled = snapshot.indexSeen
             }
             override fun actionPerformed(event: AnActionEvent) = graphify.openGraph()
         }
@@ -145,7 +177,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 add(toolbar.component, BorderLayout.NORTH)
                 add(status, BorderLayout.CENTER)
             }, BorderLayout.NORTH)
-            add(tabs, BorderLayout.CENTER)
+            add(body, BorderLayout.CENTER)
         }
         toolbar.targetComponent = panel
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.EDT)
@@ -159,15 +191,21 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             combine(graphify.state, graphify.busy, graphify.operationStatus) { snapshot, busy, message ->
                 Triple(snapshot, busy, message)
             }.collect { (snapshot, busy, message) ->
+                val setup = snapshot.action == IndexAction.SETUP
+                contentLayout.show(body, if (setup) "setup" else "index")
+                setupTitle.text = if (snapshot.indexSeen) "Индекс Graphify отсутствует" else "Graphify ещё не настроен"
+                setupButton.isEnabled = !busy
+                headline.isVisible = !setup
                 headline.text = snapshot.status.lineSequence().first()
                 replaceText(metadata, snapshot.status.substringAfter('\n', ""))
-                metadata.isVisible = metadata.text.isNotBlank()
+                metadata.isVisible = !setup && metadata.text.isNotBlank()
                 if (progress.isVisible != busy) {
                     progress.isVisible = busy
                     if (busy) progress.resume() else progress.suspend()
                 }
                 operationStatus.text = message.lineSequence().firstOrNull().orEmpty()
                 operationStatus.isVisible = message.isNotBlank()
+                status.isVisible = !setup || busy || operationStatus.isVisible
                 replaceText(report, snapshot.report.ifEmpty { "Отчёт отсутствует." })
                 replaceText(log, snapshot.log.ifEmpty { "Журнал отсутствует." })
                 toolbar.updateActionsImmediately()
