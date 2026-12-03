@@ -404,9 +404,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 operationText.value = "Операция отменена."
                 throw error
             } catch (error: Exception) {
-                operationText.value = if (updatingDocuments && error.message == "timeout")
-                    "Обработка остановлена после 30 минут без прогресса. Сохранённые результаты доступны при повторном запуске."
-                else "Исполнитель недоступен. Проверьте путь к Python в настройках."
+                operationText.value = "Исполнитель недоступен. Проверьте путь к Python в настройках."
                 if (showResult) Messages.showErrorDialog(project, operationText.value, "Graphify")
             } finally {
                 if (operationJob == kotlin.coroutines.coroutineContext[Job] || operationJob == null) {
@@ -637,6 +635,26 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             else -> appendLine("Документов в очереди: $count.")
         }
         appendLine()
+        val failedFiles = attempt?.getAsJsonArray("failed_files")?.associate { entry ->
+            val failure = entry.asJsonObject
+            failure["path"].asString to failure.getAsJsonArray("reasons").joinToString(", ") { reason ->
+                when (val code = reason.asString) {
+                    "timeout", "provider-timeout" -> "тайм-аут запроса"
+                    "other", "provider-error" -> "ошибка провайдера"
+                    "incomplete" -> "неполный результат"
+                    "file-changed" -> "файл изменился во время обработки"
+                    "local-io" -> "ошибка чтения файла или записи результата"
+                    else -> code
+                }
+            }
+        }.orEmpty()
+        if (failedFiles.isNotEmpty()) {
+            val total = attempt?.get("failed_file_count")?.asInt ?: failedFiles.size
+            appendLine("Файлы с ошибками ($total), доступны для повторной обработки:")
+            failedFiles.forEach { (path, reason) -> appendLine("  $path · $reason") }
+            if (total > failedFiles.size) appendLine("Показано первых: ${failedFiles.size}.")
+            appendLine()
+        }
         if (attempt == null) {
             appendLine("Подробности предыдущих запусков отсутствуют.")
         } else {
@@ -682,6 +700,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 "partial" to "Файлы с неполным результатом",
                 "files" to if (processing) "Файлы, переданные исполнителю" else "Файлы, найденные для обработки",
             )) {
+                if (name == "uncovered" && failedFiles.isNotEmpty()) continue
                 val entries = attempt.getAsJsonArray(name)
                 if (entries != null && !entries.isEmpty) {
                     appendLine("$label:")
@@ -693,9 +712,10 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         }
         if (files != null && !files.isEmpty) {
             appendLine()
-            appendLine("Файлы в очереди:")
+            appendLine("Остальные файлы в очереди:")
             for (file in files) {
                 val row = file.asJsonObject
+                if (row["path"].asString in failedFiles) continue
                 val reason = if (row["changed"].asBoolean) "изменён" else "ещё не индексировался"
                 val size = row["size_bytes"]?.takeUnless { it.isJsonNull }?.asLong?.let { " · ${com.intellij.openapi.util.text.StringUtil.formatFileSize(it)}" }.orEmpty()
                 appendLine("  ${row["path"].asString}$size · $reason")

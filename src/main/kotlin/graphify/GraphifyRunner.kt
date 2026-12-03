@@ -63,14 +63,13 @@ internal object GraphifyRunner {
                 if (onProgress == null) {
                     check(process.waitFor(30, TimeUnit.MINUTES)) { "timeout" }
                 } else {
-                    var deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(30)
+                    val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(30)
                     var lastStage = ""
                     while (!process.waitFor(250, TimeUnit.MILLISECONDS)) {
-                        check(System.nanoTime() < deadline) { "timeout" }
+                        check(operation == "update-docs" || System.nanoTime() < deadline) { "timeout" }
                         val stage = if (Files.exists(progress)) Files.readString(progress) else ""
                         if (stage.isNotEmpty() && stage != lastStage) {
                             lastStage = stage
-                            if (operation == "update-docs") deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(30)
                             onProgress(stage)
                         }
                     }

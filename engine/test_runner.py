@@ -161,6 +161,7 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual(attempt["destination"], "https://example.invalid")
         self.assertEqual(attempt["uncovered"], ["src/guide.md"])
         self.assertEqual(attempt["failures"], {"HTTP 401": 1})
+        self.assertEqual(attempt["failed_files"], [{"path": "src/guide.md", "reasons": ["HTTP 401"]}])
         self.assertEqual((self.out / "graph.json").read_bytes(), before)
 
         complete = {"nodes": [{"id": "guide_concept", "label": "Guide concept",
@@ -171,6 +172,15 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual((result["state"], result["indexed"]), ("updated", 1))
         self.assertEqual(json.loads((self.out / "documents-queue.json").read_text())["count"], 0)
         self.assertIn("Guide concept", {node["label"] for node in runner.validate_graph(self.out / "graph.json")["nodes"]})
+        doc.write_text("")
+        self.git("commit", "-qam", "empty the document")
+        self.run_operation("update-code")
+        with patch.dict(os.environ, provider), patch("graphify.llm.extract_corpus_parallel") as call:
+            result = self.run_operation("update-docs")
+            call.assert_not_called()
+        self.assertEqual((result["state"], result["removed"], result["documents"]), ("updated", 1, 0))
+        self.assertNotIn("Guide concept", {node["label"] for node in runner.validate_graph(self.out / "graph.json")["nodes"]})
+
 
     def test_documents_resume_from_complete_file_checkpoints(self):
         import os
@@ -210,13 +220,15 @@ class GraphifyLifecycleTest(unittest.TestCase):
             def partial(docs, **_):
                 calls.extend(docs)
                 if docs[0] == files[2]:
-                    return {**complete(docs[0]), "failed_chunks": 1}
+                    raise TimeoutError("fixture timeout")
                 return complete(docs[0])
 
             with patch("graphify.llm.extract_corpus_parallel", side_effect=partial):
                 result = self.run_operation("update-docs")
             self.assertEqual(calls, [files[2], files[1]])
             self.assertEqual((result["state"], result["indexed"], result["documents"]), ("partial", 2, 1))
+            attempt = json.loads((self.out / "documents-attempt.json").read_text())
+            self.assertEqual(attempt["failed_files"], [{"path": "src/gamma.md", "reasons": ["provider-timeout"]}])
             with patch("graphify.llm.extract_corpus_parallel", side_effect=lambda docs, **_: complete(docs[0])) as call:
                 result = self.run_operation("update-docs")
                 self.assertEqual(call.call_args.args[0], files[2:])

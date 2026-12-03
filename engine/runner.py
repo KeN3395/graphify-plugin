@@ -2,6 +2,8 @@
 import argparse
 from contextlib import redirect_stdout, redirect_stderr
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import local
+from collections import Counter
 from importlib.metadata import version
 import hashlib
 from datetime import datetime, timezone
@@ -234,14 +236,19 @@ def pending_documents(scans, tracked, root, out):
     docs = ({Path(f) for item in scans for f in item["files"]["document"]} & tracked) - {root / "AGENTS.md"}
     manifest = load_manifest(str(out / "manifest.json"), root=root)
     dirty, _ = classify_manifest_files({"document": sorted(map(str, docs))}, manifest, kind="semantic")
-    return sorted(map(Path, dirty["document"]), key=document_order), manifest
+    ordered = sorted(map(Path, dirty["document"]), key=document_order)
+    return [file for file in ordered if document_size(file) != 0], manifest
 
 
 class DocumentFailureSummary:
     """Keep only recognized failure categories from the pinned engine's chunk diagnostics."""
 
     def __init__(self):
-        self.counts = {}
+        self.worker = local()
+
+    def start_file(self):
+        self.worker.counts = Counter()
+        return self.worker.counts
 
     def write(self, text):
         match = re.match(r"\[graphify\] chunk \d+/\d+ failed: ([^\n]*)", text)
@@ -254,7 +261,9 @@ class DocumentFailureSummary:
                 category = "timeout"
             else:
                 category = "other"
-            self.counts[category] = self.counts.get(category, 0) + 1
+            counts = getattr(self.worker, "counts", None)
+            if counts is not None:
+                counts[category] += 1
         return len(text)
 
     def flush(self):
@@ -314,8 +323,13 @@ def queue_without_checkpoints(root, out, documents, manifest):
     directory = out / "cache" / "document-checkpoints"
     if not directory.is_dir():
         return document_queue(root, documents, manifest)
-    remaining = [file for file in documents
-                 if read_document_checkpoint(root, file, document_checkpoint(root, out, file, profile)) is None]
+    def has_checkpoint(file):
+        try:
+            return read_document_checkpoint(root, file, document_checkpoint(root, out, file, profile)) is not None
+        except OSError:
+            return False
+
+    remaining = [file for file in documents if not has_checkpoint(file)]
     return document_queue(root, remaining, manifest)
 
 
@@ -346,11 +360,22 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
     failures = DocumentFailureSummary()
     completed = {}
     missing = []
+    totals = Counter()
     pending = {}
 
     def report_progress():
         suffix = f":{len(missing)}" if missing else ""
         progress(f"documents-progress:{len(completed)}:{len(documents)}{suffix}")
+
+    def fail(document, reasons):
+        missing.append(document)
+        attempts = attempt.setdefault("failed_files", [])
+        if len(attempts) < 2000:
+            attempts.append({"path": str(document.relative_to(root)), "reasons": list(reasons)})
+        attempt["failed_file_count"] = len(missing)
+        attempt["uncovered"] = document_paths(root, sorted(missing)[:2000])
+        write_document_state(out, "documents-attempt.json", attempt)
+        report_progress()
 
     def merge(document, details):
         completed[document] = details
@@ -358,7 +383,11 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
         report_progress()
 
     for document in documents:
-        checkpoint = document_checkpoint(root, out, document, profile)
+        try:
+            checkpoint = document_checkpoint(root, out, document, profile)
+        except OSError:
+            fail(document, ["local-io"])
+            continue
         saved = read_document_checkpoint(root, document, checkpoint)
         if saved is not None:
             merge(document, saved)
@@ -368,10 +397,12 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
     tokens = {"input_tokens": 0, "output_tokens": 0}
 
     def extract_one(document):
-        return extract_corpus_parallel(
+        counts = failures.start_file()
+        result = extract_corpus_parallel(
             [document], backend="openai", api_key=key, model=model, root=root, cache_root=out,
             chunk_size=1, token_budget=None, max_retry_depth=0, max_concurrency=1,
         )
+        return result, counts
 
     if pending:
         workers = min(len(pending), max(1, int(os.environ.get("GRAPHIFY_CONCURRENCY", "1"))))
@@ -382,30 +413,41 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                 for future in as_completed(futures):
                     document = futures[future]
                     try:
-                        result = future.result()
+                        result, counts = future.result()
                     except Exception as error:
                         code = getattr(error, "status_code", None)
+                        reason = ("provider-timeout" if isinstance(error, TimeoutError)
+                                  or type(error).__name__ == "APITimeoutError" else "provider-error")
+                        attempt.setdefault("reason", reason)
                         if type(code) is int and 400 <= code <= 599:
                             attempt["http_status"] = code
-                        attempt["reason"] = ("provider-timeout" if isinstance(error, TimeoutError)
-                                             or type(error).__name__ == "APITimeoutError" else "provider-error")
-                        missing.append(document)
-                        report_progress()
+                            reason = f"HTTP {code}"
+                        fail(document, [reason])
                         continue
+                    totals.update(counts)
                     attempt["failed_chunks"] = attempt.get("failed_chunks", 0) + result.get("failed_chunks", 0)
                     directory, name, identity = pending[document]
-                    if not complete_document(root, document, result) or document_checkpoint(root, out, document, profile)[2] != identity:
-                        missing.append(document)
-                        report_progress()
+                    if not complete_document(root, document, result):
+                        reasons = list(counts)
+                        if result.get("_partial_files") or not reasons and not result.get("failed_chunks"):
+                            reasons.append("incomplete")
+                        fail(document, reasons or ["provider-error"])
                         continue
-                    directory.mkdir(parents=True, exist_ok=True)
-                    write_document_state(directory, name, {"identity": identity, "result": result})
+                    try:
+                        if document_checkpoint(root, out, document, profile)[2] != identity:
+                            fail(document, ["file-changed"])
+                            continue
+                        directory.mkdir(parents=True, exist_ok=True)
+                        write_document_state(directory, name, {"identity": identity, "result": result})
+                    except OSError:
+                        fail(document, ["local-io"])
+                        continue
                     merge(document, result)
                     for field in tokens:
                         tokens[field] += result.get(field) or 0
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-    attempt["failures"] = failures.counts
+    attempt["failures"] = dict(totals)
     attempt["uncovered"] = document_paths(root, sorted(missing)[:2000])
     if missing:
         attempt.setdefault("reason", "incomplete")
@@ -545,7 +587,7 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         f for f in manifest_rows
         if manifest_rows[f].get("semantic_hash")
         and any(Path(f).is_relative_to(root / path) for path in paths)
-        and not Path(f).exists()
+        and (not Path(f).exists() or document_size(Path(f)) == 0)
     }
     sem = None
     refreshed = set()
