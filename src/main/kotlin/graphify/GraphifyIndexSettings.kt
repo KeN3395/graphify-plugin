@@ -60,7 +60,8 @@ internal class GraphifyIndexFields(
             cell(pathEditor(exclusions, "Исключить папки") {
                 val selected = chooseFolders(true).map { "@dir:$it" }
                 if (selected.isNotEmpty()) replacePaths(exclusions, (entries(exclusions) + selected).distinct())
-            }).comment("Папки исключаются вместе с содержимым. Шаблоны применяются и в обычном режиме, и в Deep.")
+            }).comment("Graphify уже пропускает node_modules, .git, .idea, dist, build и ряд типовых кэшей. " +
+                "Добавляйте сюда исключения своего проекта. Они действуют и в обычном режиме, и в Deep.")
             button("Добавить шаблон…") {
                 val pattern = Messages.showInputDialog(project, "Шаблон пути, например *.min.js", "Исключение Graphify", null)
                     ?.trim()?.takeIf(String::isNotEmpty)
