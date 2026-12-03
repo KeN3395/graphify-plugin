@@ -15,6 +15,18 @@ class RunnerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.validate_graph(graph)
 
+    def test_automatic_index_attempt_is_linkable_in_the_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            attempt_id = "a1234567-1234-1234-1234-123456789abc"
+            commit = "a" * 40
+            runner.log_operation(out, "update-code", {"state": "failed", "error": "ValueError"},
+                                 {"automatic_id": attempt_id, "automatic_head": commit, "key": "fixture-secret"})
+            log = (out / "ide-update.log").read_text()
+            item = json.loads(log)
+            self.assertEqual((item["automatic_id"], item["commit"], item["state"]), (attempt_id, commit, "failed"))
+            self.assertNotIn("fixture-secret", log)
+
     def test_rolls_back_incomplete_publication(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
@@ -233,6 +245,57 @@ class GraphifyLifecycleTest(unittest.TestCase):
                 result = self.run_operation("update-docs")
                 self.assertEqual(call.call_args.args[0], files[2:])
             self.assertEqual((result["state"], result["indexed"], result["documents"]), ("updated", 1, 0))
+
+    def test_selected_document_retry_keeps_other_files_pending(self):
+        files = [self.root / "src" / f"retry_{name}.md" for name in ("alpha", "beta", "gamma")]
+        for file in files:
+            file.write_text(f"# {file.stem}\n\nSample documentation.\n")
+        self.git("add", "src")
+        self.git("commit", "-qm", "add retry fixtures")
+        self.run_operation("initialize")
+        provider = {"OPENAI_BASE_URL": "https://example.invalid/v1", "OPENAI_MODEL": "fixture",
+                    "OPENAI_API_KEY": "fixture", "GRAPHIFY_CONCURRENCY": "1"}
+
+        def complete(docs, **_):
+            file = docs[0]
+            return {"nodes": [{"id": file.stem, "label": file.stem, "source_file": str(file),
+                               "_origin": "semantic"}], "edges": []}
+
+        with patch.dict(runner.os.environ, provider), patch.object(runner, "openai_available", return_value=True):
+            with patch("graphify.llm.extract_corpus_parallel", side_effect=TimeoutError):
+                self.run_operation("update-docs")
+            with patch("graphify.llm.extract_corpus_parallel", side_effect=complete) as extract:
+                result = self.run_operation("update-docs", {"selected_documents": ["src/retry_gamma.md"]})
+                self.assertEqual([call.args[0][0] for call in extract.call_args_list], files[2:])
+                self.assertEqual((result["indexed"], result["documents"]), (1, 2))
+                attempt = json.loads((self.out / "documents-attempt.json").read_text())
+                self.assertEqual({item["path"] for item in attempt["failed_files"]},
+                                 {"src/retry_alpha.md", "src/retry_beta.md"})
+                result = self.run_operation("update-docs", {"selected_documents": ["src/retry_gamma.md", "../outside.md"]})
+                self.assertEqual(result["state"], "selection-empty")
+                self.assertEqual(extract.call_count, 1)
+
+    def test_scope_preview_is_read_only_and_uses_draft_paths(self):
+        for path, content in {"src/guide.md": "# Main guide\n\nDocumentation for preview.\n",
+                              "src/deep/guide.md": "# Deep guide\n\nDocumentation for preview.\n",
+                              "src/ignored/main.php": "<?php function excluded() {}\n"}.items():
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(content)
+        self.git("add", "src")
+        self.git("commit", "-qm", "add preview fixtures")
+        (self.root / "src/untracked.php").write_text("<?php function untracked() {}")
+        preview_out = self.root / ".agents" / "draft-preview"
+        result = runner.execute(self.root, preview_out, "scope-preview", {
+            "include_roots": ["src"], "exclude": ["@dir:src/ignored"], "deep_roots": ["src/deep"],
+        })
+        self.assertEqual(result["state"], "ok")
+        groups = result["groups"]
+        self.assertEqual(groups["code"]["paths"], ["src/main.php"])
+        self.assertEqual(groups["documents"]["paths"], ["src/guide.md"])
+        self.assertEqual(groups["deep"]["paths"], ["src/deep/guide.md"])
+        self.assertEqual(groups["excluded"]["paths"], ["src/ignored/main.php"])
+        self.assertFalse(preview_out.exists())
 
     def test_scoped_deep_refresh_and_report_preview(self):
         import os

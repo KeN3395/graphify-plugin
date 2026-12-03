@@ -24,7 +24,7 @@ from status import check, explicitly_excluded, git, repository_for_scope, scoped
 
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "documents-queue.json", "graph.json")
-OPERATIONS = ("check", "scope", "save-scope", "index-settings", "setup-project", "skill-release", "skill-update", "document-queue", "update-code", "update-docs",
+OPERATIONS = ("check", "scope", "scope-preview", "save-scope", "index-settings", "setup-project", "skill-release", "skill-update", "document-queue", "update-code", "update-docs",
               "test-provider", "provider-models", "backups", "prune-backups", "initialize", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster", "report-preview", "report-review", "label-report")
 
 
@@ -184,6 +184,14 @@ def read_scope(root, out, *, require_existing=True):
     scope = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {"include_roots": ["."]}
     paths = scope_paths(root, scope["include_roots"], require_existing=require_existing)
     return scope, paths
+
+
+def tracked_files(repo, head):
+    return {repo / os.fsdecode(file) for file in git(repo, "ls-tree", "-rz", "--name-only", head).split(b"\0") if file}
+
+
+def code_candidates(scans, tracked):
+    return {Path(file) for item in scans for file in item["files"]["code"]} & tracked
 
 
 def scan(root, out, paths, scope):
@@ -592,7 +600,7 @@ def enrich_graph_html(path, graph, communities, aggregate):
     path.write_text(html, encoding="utf-8")
 
 
-def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progress=lambda stage: None, deep_only=False, label_report=False):
+def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progress=lambda stage: None, deep_only=False, label_report=False, selected_documents=None):
     from graphify.analyze import god_nodes, suggest_questions
     from graphify.build import _is_ast_tier, build_merge
     from graphify.cluster import cluster, label_communities_by_hub, remap_communities_to_previous, score_all
@@ -619,8 +627,8 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         return {"state": "reindex"}
     layer_warning = check_knowledge_sources(root, out, scope) if rebuild else 0
     scans = scan(root, out, paths, scope)
-    tracked = {repo / os.fsdecode(f) for f in git(repo, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
-    eligible = {Path(f) for item in scans for f in item["files"]["code"]} & tracked
+    tracked = tracked_files(repo, head)
+    eligible = code_candidates(scans, tracked)
     deep_roots = scope.get("deep_roots", [])
     documents, manifest_rows = pending_documents(scans, tracked, root, out, deep_roots)
     waiting = set(documents_without_checkpoints(root, out, documents, deep_roots))
@@ -636,11 +644,18 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         and any(Path(f).is_relative_to(root / path) for path in paths)
         and (not Path(f).exists() or document_size(Path(f)) == 0)
     }
+    deferred_deletions = bool(deleted_docs) and selected_documents is not None
     sem = None
     refreshed = set()
     remaining = set(documents)
     if attempt is not None:
-        selected = [file for file in documents if not deep_only or in_deep_scope(root, file, deep_roots)]
+        selected = [file for file in documents
+                    if (not deep_only or in_deep_scope(root, file, deep_roots))
+                    and (selected_documents is None or file.relative_to(root).as_posix() in selected_documents)]
+        if selected_documents is not None:
+            deleted_docs = set()
+            if not selected:
+                return {"state": "selection-empty", "documents": queue["count"]}
         if deep_only and not deep_roots:
             return {"state": "failed", "error": "no-deep-roots"}
         if deep_only and not selected:
@@ -652,14 +667,16 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         def checkpointed(document):
             remaining.discard(document)
             waiting.discard(document)
-            attempt["processed"] = sum(file not in remaining for file in selected)
+            attempt["processed"] = attempt.get("processed", 0) + 1
+            if selected_documents is not None:
+                attempt.setdefault("completed_selection", []).append(document.relative_to(root).as_posix())
             write_document_state(out, "documents-queue.json", document_queue(root, [file for file in documents if file in waiting], manifest_rows))
 
         extraction = extract_documents(root, out, selected, attempt, progress, checkpointed, deep_roots)
         if extraction is not None:
             sem, refreshed = extraction
             progress("documents-publish")
-    pending = bool(remaining) or bool(deleted_docs and operation != "update-docs")
+    pending = bool(remaining) or deferred_deletions or bool(deleted_docs and operation != "update-docs")
     if operation != "update-docs":
         deleted_docs = set()
     if pending:
@@ -1034,11 +1051,66 @@ def index_settings(root, out, data):
             "rules_written": written, "skill": skill, "scope_changed": bool(data.get("save") and changed)}
 
 
+def scope_preview(root, out, data):
+    from graphify.detect import ignored_predicate
+
+    scope = index_settings(root, out, data)
+    if scope["state"] != "ok":
+        return scope
+    paths = scope["include_roots"]
+    repo = repository_for_scope(root, paths)
+    if repo is None:
+        return {"state": "git-required"}
+    try:
+        head = git(repo, "rev-parse", "--verify", "HEAD").decode().strip()
+    except subprocess.CalledProcessError:
+        return {"state": "git-required"}
+    tracked = tracked_files(repo, head)
+    with tempfile.TemporaryDirectory(prefix="graphify-preview-") as directory:
+        scans = scan(root, Path(directory), paths, scope)
+    code = code_candidates(scans, tracked)
+    documents = {file for file in document_candidates(scans, tracked, root) if document_size(file) != 0}
+    deep = {file for file in documents if in_deep_scope(root, file, scope["deep_roots"])}
+    patterns, exact, folders = scope_exclusions(scope)
+    checks = [(root / entry, ignored_predicate(root / entry, extra_excludes=patterns))
+              for entry in paths if (root / entry).is_dir()]
+    excluded = set()
+    for file in tracked - code - documents:
+        relevant = [ignored for base, ignored in checks if file.is_relative_to(base)]
+        if relevant and (explicitly_excluded(file.relative_to(root), exact, folders)
+                         or all(ignored(file) for ignored in relevant)):
+            excluded.add(file)
+    groups = {"code": code, "documents": documents - deep, "deep": deep, "excluded": excluded}
+    return {"state": "ok", "head": head, "groups": {
+        name: {"count": len(files), "paths": sorted(document_paths(root, files))[:500]}
+        for name, files in groups.items()
+    }}
+
+
+def finish_selected_attempt(out, attempt, previous, selected):
+    # A selective retry must preserve the last error on untouched documents.
+    if selected is not None:
+        failures = {row["path"]: row for row in attempt.get("failed_files", [])}
+        completed = set(attempt.pop("completed_selection", []))
+        for row in previous:
+            if row["path"] not in completed:
+                failures.setdefault(row["path"], row)
+        if failures:
+            attempt["failed_files"] = list(failures.values())[:2000]
+            attempt["failed_file_count"] = max(len(failures), attempt.get("failed_file_count", 0))
+    attempt["finished"] = datetime.now(timezone.utc).isoformat()
+    write_document_state(out, "documents-attempt.json", attempt)
+
+
 def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
     if operation == "check":
         return check(root, out)
     if operation == "index-settings":
         return index_settings(root, out, data)
+    if operation == "scope-preview":
+        draft = {key: value for key, value in (data or {}).items()
+                 if key in {"include_roots", "exclude", "deep_roots"}}
+        return scope_preview(root, out, draft)
     if operation == "setup-project":
         from skill_release import installed_release, release_operation
 
@@ -1151,18 +1223,36 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
             if repo is None:
                 return {"state": "git-required"}
             head = git(repo, "rev-parse", "HEAD").decode().strip()
-            tracked = {repo / os.fsdecode(f) for f in git(repo, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
+            tracked = tracked_files(repo, head)
             deep_roots = scope.get("deep_roots", [])
             documents, manifest = pending_documents(scan(root, out, paths, scope), tracked, root, out, deep_roots)
             queue = queue_without_checkpoints(root, out, documents, manifest, deep_roots)
             write_document_state(out, "documents-queue.json", queue)
             return {"state": "ok", "documents": queue["count"]}
         if operation == "update-docs":
+            data = data or {}
+            selection = data.get("selected_documents")
+            if selection is not None and (not isinstance(selection, list) or len(selection) > 2000
+                                          or not all(isinstance(file, str) for file in selection)):
+                return {"state": "failed", "error": "invalid-document-selection"}
+            selected = set(selection) if selection is not None else None
+            previous = []
+            if selected is not None:
+                old_attempt = out / "documents-attempt.json"
+                if old_attempt.is_file() and not old_attempt.is_symlink() and old_attempt.stat().st_size <= 8_000_000:
+                    try:
+                        entries = json.loads(old_attempt.read_text()).get("failed_files", [])
+                        if isinstance(entries, list):
+                            previous = [row for row in entries if isinstance(row, dict)
+                                        and isinstance(row.get("path"), str) and isinstance(row.get("reasons"), list)]
+                    except (OSError, ValueError, AttributeError):
+                        pass
             attempt = {"started": datetime.now(timezone.utc).isoformat(), "state": "scanning"}
             try:
-                write_document_state(out, "documents-attempt.json", attempt)
+                if selected is None:
+                    write_document_state(out, "documents-attempt.json", attempt)
                 result = update_index(root, out, operation, scope, paths, keep, attempt, progress,
-                                      deep_only=bool((data or {}).get("deep_only")))
+                                      deep_only=bool(data.get("deep_only")), selected_documents=selected)
                 attempt["state"] = result["state"]
                 return {**result, **{key: attempt[key] for key in ("reason", "indexed", "removed", "failed_chunks", "http_status", "missing_provider_fields", "processed", "reused")
                                      if key in attempt}}
@@ -1173,8 +1263,8 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
                 attempt.update(state="failed", reason="local-error")
                 raise
             finally:
-                attempt["finished"] = datetime.now(timezone.utc).isoformat()
-                write_document_state(out, "documents-attempt.json", attempt)
+                if attempt["state"] != "selection-empty":
+                    finish_selected_attempt(out, attempt, previous, selected)
         return update_index(root, out, "recluster" if operation == "label-report" else operation,
                             scope, paths, keep, label_report=operation == "label-report")
 
@@ -1183,7 +1273,7 @@ def cancel(*_):
     raise Cancelled()
 
 
-def log_operation(out, operation, result):
+def log_operation(out, operation, result, data=None):
     if not out.is_dir() or operation not in {
         "save-scope", "update-code", "update-docs", "test-provider",
         "initialize", "rebuild", "remove", "restore", "recluster", "setup-project",
@@ -1198,6 +1288,13 @@ def log_operation(out, operation, result):
             fields = {"time": datetime.now(timezone.utc).isoformat(), "operation": operation}
             fields.update({key: result[key] for key in ("state", "error", "documents", "layer_warnings", "reason", "indexed", "removed", "failed_chunks", "http_status", "failed_count", "failed_files")
                            if key in result})
+            if operation == "update-code" and isinstance(data, dict):
+                attempt_id = data.get("automatic_id")
+                head = data.get("automatic_head")
+                if isinstance(attempt_id, str) and re.fullmatch(r"[0-9a-f-]{36}", attempt_id):
+                    fields["automatic_id"] = attempt_id
+                    if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+                        fields["commit"] = head
             handle.write(json.dumps(fields) + "\n")
     except OSError:
         pass
@@ -1213,6 +1310,7 @@ def main():
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, cancel)
     out = None
+    data = None
 
     def report_progress(stage):
         if args.progress_file is not None:
@@ -1246,7 +1344,7 @@ def main():
             os.environ["GRAPHIFY_OUT"] = str(out)
             if args.operation == "update-docs":
                 os.environ["GRAPHIFY_NO_INCREMENTAL_CACHE"] = "1"
-            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "index-settings", "setup-project", "skill-update", "nodes", "navigate", "export", "restore", "update-docs") and not sys.stdin.isatty() else None
+            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "scope-preview", "index-settings", "setup-project", "skill-update", "nodes", "navigate", "export", "restore", "update-code", "update-docs") and not sys.stdin.isatty() else None
             if args.operation not in ("check", "test-provider", "provider-models", "index-settings", "skill-release", "skill-update") and version("graphifyy") != "0.9.96":
                 raise ValueError("unsupported Graphify version")
             with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
@@ -1256,7 +1354,7 @@ def main():
     except Exception as error:
         result = {"state": "failed", "error": type(error).__name__}
     if out is not None:
-        log_operation(out, args.operation, result)
+        log_operation(out, args.operation, result, data)
     print(json.dumps({**result, "protocol": 1}, ensure_ascii=True), flush=True)
     return int(result["state"] == "failed")
 

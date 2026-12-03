@@ -24,6 +24,11 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.ActionLink
+import com.intellij.ui.table.JBTable
+import javax.swing.table.AbstractTableModel
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
 import com.intellij.ui.components.JBList
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.components.JBTabbedPane
@@ -70,26 +75,72 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         val report = readOnlyText().apply { font = headline.font.deriveFont(Font.PLAIN) }
         val log = readOnlyText()
         val queue = readOnlyText().apply { font = headline.font.deriveFont(Font.PLAIN) }
+        val queueModel = DocumentQueueTableModel()
+        val queueTable = JBTable(queueModel).apply {
+            setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION)
+            autoCreateRowSorter = true
+            emptyText.text = "Нет документов в очереди"
+            columnModel.getColumn(0).preferredWidth = 350
+            columnModel.getColumn(1).preferredWidth = 75
+            columnModel.getColumn(2).preferredWidth = 95
+            columnModel.getColumn(3).preferredWidth = 210
+        }
+        fun selectedDocuments() = queueTable.selectedRows.map { queueModel.files[queueTable.convertRowIndexToModel(it)] }
+        fun openSelectedDocument() {
+            val document = selectedDocuments().singleOrNull() ?: return
+            graphify.openSource(JsonObject().apply { addProperty("source_file", document.path) })
+        }
+        queueTable.addMouseListener(object : MouseAdapter() {
+            override fun mouseClicked(event: MouseEvent) {
+                if (javax.swing.SwingUtilities.isLeftMouseButton(event) && event.clickCount == 2 &&
+                    queueTable.rowAtPoint(event.point) >= 0) openSelectedDocument()
+            }
+        })
         lateinit var queueRefresh: javax.swing.JButton
         lateinit var queueUpdate: javax.swing.JButton
         lateinit var queueStop: javax.swing.JButton
+        lateinit var queueOpen: javax.swing.JButton
+        lateinit var queueRetry: javax.swing.JButton
+        lateinit var queueDetails: javax.swing.JButton
+        fun updateQueueActions() {
+            val selected = selectedDocuments()
+            queueOpen.isEnabled = selected.size == 1
+            queueDetails.isEnabled = selected.singleOrNull()?.error != null
+            queueRetry.isEnabled = queueUpdate.isEnabled && selected.isNotEmpty()
+        }
         val queuePanel = JPanel(BorderLayout()).apply {
             add(panel {
                 row {
                     queueRefresh = button("Проверить очередь") {
                         graphify.run("document-queue", showResult = false)
                     }.component
-                    queueUpdate = button("Обновить документацию") {
-                        graphify.run("update-docs")
-                    }.component
-                    queueStop = button("Остановить обработку") {
+                    queueUpdate = button("Обновить документацию") { graphify.run("update-docs") }.component
+                    queueStop = button("Остановить") {
                         queueStop.isEnabled = false
                         graphify.cancelOperation()
                     }.component.apply { isEnabled = false }
                 }
+                row {
+                    queueOpen = button("Открыть файл") { openSelectedDocument() }.component
+                    queueDetails = button("Причина ошибки") {
+                        selectedDocuments().singleOrNull()?.let { showText(project, it.path, it.error.orEmpty()) }
+                    }.component
+                    queueRetry = button("Обработать выбранные") {
+                        val paths = selectedDocuments().map(QueuedDocument::path)
+                        if (paths.isNotEmpty()) graphify.run("update-docs", JsonObject().apply {
+                            add("selected_documents", JsonArray().apply { paths.forEach { add(it) } })
+                        })
+                    }.component
+                }
             }, BorderLayout.NORTH)
-            add(JBScrollPane(queue), BorderLayout.CENTER)
+            val summary = JBScrollPane(queue).apply { preferredSize = JBUI.size(440, 115) }
+            add(com.intellij.ui.JBSplitter(true, 0.72f).apply {
+                firstComponent = JBScrollPane(queueTable)
+                secondComponent = summary
+            }, BorderLayout.CENTER)
         }
+        queueTable.selectionModel.addListSelectionListener { updateQueueActions() }
+        updateQueueActions()
         val reportPanel = JPanel(BorderLayout()).apply {
             add(panel {
                 row {
@@ -112,6 +163,19 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             addTab("Отчёт", reportPanel)
             addTab("Очередь", queuePanel)
             addTab("Журнал", JBScrollPane(log))
+        }
+        val autoStatus = readOnlyText().apply {
+            font = headline.font.deriveFont(Font.PLAIN)
+            isOpaque = false
+            border = JBUI.Borders.empty()
+        }
+        val autoLogLink = ActionLink("Запись автообновления в журнале") {
+            val id = (graphify.lastAutomaticAttempt.value ?: graphify.state.value.loggedAutomaticAttempt)?.id
+                ?: return@ActionLink
+            val entry = Regex("(?m)^.*" + Regex.escape(id) + ".*$").find(log.text) ?: return@ActionLink
+            tabs.selectedIndex = 2
+            log.requestFocusInWindow()
+            log.select(entry.range.first, entry.range.last + 1)
         }
         val setupTitle = JBLabel("Graphify ещё не настроен").apply { font = font.deriveFont(Font.BOLD) }
         val setupText = readOnlyText().apply {
@@ -211,7 +275,10 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 graphify.run("scope", resultAction = { showScope(project, graphify, it) })
             }
             item("Повторить кластеризацию") { graphify.run("recluster") }
-            item("Полный реиндекс") { graphify.run("rebuild") }
+            item("Предпросмотр индексации") {
+                graphify.run("scope-preview", resultAction = { showGraphifyScopePreview(project, it) })
+            }
+            item("Полный реиндекс") { graphify.runIndexAction(IndexAction.REBUILD) }
             item("Удалить индекс") {
                 if (Messages.showYesNoDialog(
                         project, "Переместить индекс в резервную копию?", "Graphify", null
@@ -279,7 +346,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 add(progress, BorderLayout.WEST)
                 add(operationStatus, BorderLayout.CENTER)
             }
-            for (component in listOf(headline, metadata, operationRow)) {
+            for (component in listOf(headline, metadata, autoStatus, autoLogLink, operationRow)) {
                 component.alignmentX = java.awt.Component.LEFT_ALIGNMENT
                 add(component)
             }
@@ -302,7 +369,30 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         toolWindow.contentManager.addContent(content)
         scope.launch {
             var trackingDocuments = false
-            combine(graphify.state, graphify.busy, graphify.operationStatus) { snapshot, busy, message ->
+            combine(graphify.state, graphify.busy, graphify.operationStatus, graphify.lastAutomaticAttempt) { snapshot, busy, message, currentAttempt ->
+                val attempt = currentAttempt ?: snapshot.loggedAutomaticAttempt
+                val enabled = snapshot.autoUpdateEnabled
+                val automatic = when {
+                    !enabled -> "Автообновление выключено."
+                    attempt != null && attempt.result == null -> "Автообновление выполняется."
+                    snapshot.gitState == "dirty" -> "Автообновление ждёт коммита в области индексации."
+                    snapshot.gitState == "reindex" -> "Автообновление ждёт полного реиндекса."
+                    snapshot.gitState == "git-required" -> "Автообновление ждёт Git-репозитория с первым коммитом."
+                    snapshot.canUpdateCode && busy -> "Автообновление ждёт завершения текущей операции."
+                    snapshot.canUpdateCode && currentAttempt?.waitingToRetry == true ->
+                        "Автообновление повторит попытку при следующей проверке индекса."
+                    snapshot.canUpdateCode && currentAttempt?.head != snapshot.head -> "Автообновление готовится к запуску."
+                    snapshot.canUpdateCode -> "После ошибки доступно ручное обновление индекса."
+                    snapshot.gitState in setOf("current", "stale") -> "Автообновление ждёт изменений кода."
+                    else -> "Автообновление ждёт доступного индекса."
+                }
+                val details = attempt?.let {
+                    val time = java.time.format.DateTimeFormatter.ofPattern("dd.MM HH:mm:ss")
+                        .withZone(java.time.ZoneId.systemDefault()).format(it.started)
+                    listOfNotNull(time, it.head?.take(9), it.result).joinToString(" · ")
+                }
+                replaceText(autoStatus, listOfNotNull(automatic, details).joinToString("\n"))
+                autoLogLink.isVisible = attempt?.result != null && attempt.id in snapshot.log
                 Triple(snapshot, busy, message)
             }.collect { (snapshot, busy, message) ->
                 val setup = snapshot.action == IndexAction.SETUP
@@ -317,6 +407,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 setupTitle.text = if (snapshot.indexSeen) "Индекс Graphify отсутствует" else "Graphify ещё не настроен"
                 setupButton.isEnabled = !busy
                 headline.isVisible = !setup
+                autoStatus.isVisible = !setup
                 replaceText(headline, snapshot.status.lineSequence().first())
                 replaceText(metadata, snapshot.status.substringAfter('\n', ""))
                 metadata.isVisible = !setup && metadata.text.isNotBlank()
@@ -335,7 +426,20 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 queueStop.isEnabled = processingDocuments
                 if (processingDocuments && !trackingDocuments) tabs.selectedComponent = queuePanel
                 trackingDocuments = processingDocuments
-                replaceText(queue, snapshot.documentQueue.ifEmpty { "Сведения об очереди пока недоступны." })
+                val files = snapshot.documentQueue.files
+                if (files != queueModel.files) {
+                    val selected = selectedDocuments().mapTo(mutableSetOf(), QueuedDocument::path)
+                    queueModel.replace(files)
+                    queueTable.clearSelection()
+                    files.forEachIndexed { index, file ->
+                        if (file.path in selected) {
+                            val viewIndex = queueTable.convertRowIndexToView(index)
+                            if (viewIndex >= 0) queueTable.addRowSelectionInterval(viewIndex, viewIndex)
+                        }
+                    }
+                }
+                updateQueueActions()
+                replaceText(queue, snapshot.documentQueue.summary.ifEmpty { "Сведения об очереди пока недоступны." })
                 replaceText(report, snapshot.report.ifEmpty { "Отчёт отсутствует." })
                 replaceText(log, snapshot.log.ifEmpty { "Журнал отсутствует." })
                 toolbar.updateActionsImmediately()
@@ -613,4 +717,68 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         area.text = text
         area.caretPosition = 0
     }
+}
+
+
+private class DocumentQueueTableModel : AbstractTableModel() {
+    var files: List<QueuedDocument> = emptyList()
+        private set
+
+    fun replace(rows: List<QueuedDocument>) {
+        files = rows
+        fireTableDataChanged()
+    }
+
+    override fun getRowCount() = files.size
+    override fun getColumnCount() = 4
+    override fun getColumnName(column: Int) = listOf("Документ", "Размер", "Статус", "Причина ошибки")[column]
+    override fun getValueAt(row: Int, column: Int): String {
+        val file = files[row]
+        return when (column) {
+            0 -> file.path
+            1 -> file.size?.let(com.intellij.openapi.util.text.StringUtil::formatFileSize).orEmpty()
+            2 -> file.status
+            else -> file.error.orEmpty()
+        }
+    }
+}
+
+
+internal fun showGraphifyScopePreview(project: Project, result: JsonObject, rebuilding: Boolean = false): Boolean {
+    val groups = result.getAsJsonObject("groups")
+    val previews = JBTabbedPane()
+    for ((id, title) in listOf(
+        "code" to "Код", "documents" to "Документация", "deep" to "Deep", "excluded" to "Исключено",
+    )) {
+        val group = groups.getAsJsonObject(id)
+        val count = group["count"].asInt
+        val paths = group.getAsJsonArray("paths").map { it.asString }
+        val text = JBTextArea().apply {
+            isEditable = false
+            this.text = buildString {
+                if (paths.isEmpty()) appendLine("Нет файлов.")
+                if (paths.size < count) appendLine("Показано ${paths.size} из $count файлов.")
+                paths.forEach { appendLine(it) }
+            }
+            caretPosition = 0
+        }
+        previews.addTab("$title ($count)", JBScrollPane(text))
+    }
+    val dialog = object : DialogWrapper(project) {
+        init {
+            title = "Предпросмотр индексации"
+            setOKButtonText(if (rebuilding) "Переиндексировать" else "Готово")
+            init()
+        }
+
+        override fun createActions() = if (rebuilding) arrayOf(okAction, cancelAction) else arrayOf(okAction)
+
+        override fun createCenterPanel() = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
+            preferredSize = JBUI.size(690, 420)
+            val commit = result["head"].asString.take(9)
+            add(JBLabel("Файлы из Git · $commit"), BorderLayout.NORTH)
+            add(previews, BorderLayout.CENTER)
+        }
+    }
+    return dialog.showAndGet()
 }

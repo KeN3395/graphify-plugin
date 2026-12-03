@@ -67,6 +67,9 @@ internal class GraphifyIndexFields(
                 if (pattern != null) replacePaths(exclusions, (entries(exclusions) + pattern).distinct())
             }
         }.layout(RowLayout.PARENT_GRID)
+        if (!setup) row {
+            button("Предпросмотр индексации") { previewScope() }
+        }
         if (setup) agentRows(this, setup = true)
     }
 
@@ -118,6 +121,17 @@ internal class GraphifyIndexFields(
         add("include_roots", toJson(entries(roots)))
         add("deep_roots", toJson(entries(deep)))
         add("exclude", toJson(entries(exclusions)))
+    }
+
+    private fun previewScope() {
+        val draft = setupRequest()
+        if (!scopesEdited() && entries(roots).isEmpty()) {
+            listOf("include_roots", "deep_roots", "exclude").forEach(draft::remove)
+        }
+        graphify.configureIndex(directory.text.trim(), draft, operation = "scope-preview") { result ->
+            if (result["state"]?.asString == "ok") showGraphifyScopePreview(project, result)
+            else showError(result)
+        }
     }
 
     private fun copyRules() {
@@ -261,6 +275,7 @@ internal class GraphifyIndexFields(
     private fun showError(result: JsonObject) {
         val message = when {
             result["error"]?.asString == "deep-outside-scope" -> "Выберите для Deep папки внутри области сканирования."
+            result["state"]?.asString == "git-required" -> "Выберите папки одного Git-репозитория с первым коммитом."
             result["state"]?.asString == "busy" -> "Индекс занят. Повторите после завершения операции."
             result["error"]?.asString == "agents-write" -> {
                 val prefix = if (result["scope_saved"]?.asBoolean == true) "Область индексации сохранена. " else ""
