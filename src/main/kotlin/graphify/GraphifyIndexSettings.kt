@@ -6,12 +6,21 @@ import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.vfs.LocalFileSystem
-import com.intellij.ui.components.JBList
+import com.intellij.ui.table.JBTable
 import java.nio.file.Path
-import javax.swing.DefaultListModel
+import javax.swing.table.DefaultTableModel
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
-import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.icons.AllIcons
+import com.intellij.ui.ToolbarDecorator
+import com.intellij.ui.dsl.builder.RowLayout
+import com.intellij.util.ui.JBUI
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
+import javax.swing.ListSelectionModel
+import javax.swing.SwingUtilities
+import javax.swing.table.DefaultTableCellRenderer
+import java.awt.Cursor
 import com.intellij.ui.dsl.builder.Panel
 import java.awt.datatransfer.StringSelection
 
@@ -24,48 +33,52 @@ internal class GraphifyIndexFields(
     val directory = com.intellij.ui.components.JBTextField(initialDirectory, 32)
     private val roots = pathList(initialRoots.lines().filter(String::isNotBlank))
     private val deep = pathList(emptyList())
-    private val exclusions = com.intellij.ui.components.JBTextArea(3, 32)
+    private val exclusions = pathList(emptyList())
     val writeAutomatically = com.intellij.ui.components.JBCheckBox("Синхронизировать ссылку в корневом AGENTS.md")
     private var baselineRoots = entries(roots)
     private var baselineDeep = emptyList<String>()
-    private var baselineExclusions = ""
+    private var baselineExclusions = emptyList<String>()
     private var sequence = 0
 
     fun rows(panel: Panel, setup: Boolean = false) = with(panel) {
         row("Каталог индекса:") {
-            cell(directory).align(AlignX.FILL).resizableColumn()
-                .comment("Путь от корня проекта. По умолчанию .agents/graphify.")
+            cell(directory).comment("Путь от корня проекта. По умолчанию .agents/graphify.")
             button("Выбрать…") { chooseFolders(false).firstOrNull()?.let { directory.text = it } }
-        }
-        row("Каталоги сканирования:") {
-            scrollCell(roots).align(AlignX.FILL).resizableColumn()
-                .comment("Код разбирается локально. Смена папок потребует полного реиндекса. Точка означает весь проект.")
+        }.layout(RowLayout.PARENT_GRID)
+        row("Сканировать:") {
+            cell(pathEditor(roots, "Добавить папки") { addFolders(roots) })
+                .comment("Код разбирается локально. Смена папок требует полного реиндекса. Точка означает весь проект.")
                 .validationOnApply {
                     if (scopesEdited() && entries(roots).isEmpty()) error("Укажите хотя бы один каталог.") else null
                 }
-        }
-        row {
-            button("Добавить папки…") { addFolders(roots) }
-            button("Убрать выбранные") { removeFolders(roots) }
-        }
+        }.layout(RowLayout.PARENT_GRID)
         row("Области Deep:") {
-            scrollCell(deep).align(AlignX.FILL).resizableColumn()
-                .comment("Deep ищет дополнительные смысловые связи через настроенный API. Выберите подпапки области сканирования. Пустой список оставляет обычный режим.")
-        }
-        row {
-            button("Добавить области Deep…") { addFolders(deep) }
-            button("Убрать выбранные") { removeFolders(deep) }
-        }
+            cell(pathEditor(deep, "Добавить области Deep") { addFolders(deep) })
+                .comment("Дополнительный анализ через API. Выбирайте папки внутри области сканирования.")
+        }.layout(RowLayout.PARENT_GRID)
         row("Исключения:") {
-            scrollCell(exclusions).align(AlignX.FILL).resizableColumn()
-                .comment("По одному шаблону на строку. Исключённые файлы пропускаются в обычном режиме и в Deep.")
-        }
+            cell(pathEditor(exclusions, "Исключить папки") {
+                val selected = chooseFolders(true).map { "@dir:$it" }
+                if (selected.isNotEmpty()) replacePaths(exclusions, (entries(exclusions) + selected).distinct())
+            }).comment("Папки исключаются вместе с содержимым. Шаблоны применяются и в обычном режиме, и в Deep.")
+            button("Добавить шаблон…") {
+                val pattern = Messages.showInputDialog(project, "Шаблон пути, например *.min.js", "Исключение Graphify", null)
+                    ?.trim()?.takeIf(String::isNotEmpty)
+                if (pattern != null) replacePaths(exclusions, (entries(exclusions) + pattern).distinct())
+            }
+        }.layout(RowLayout.PARENT_GRID)
+        if (setup) agentRows(this, setup = true)
+    }
+
+    fun agentRows(panel: Panel, setup: Boolean = false) = with(panel) {
         row {
             if (setup) writeAutomatically.text = "Добавить ссылку в корневой AGENTS.md"
-            cell(writeAutomatically)
+            cell(writeAutomatically).apply {
+                if (!setup) comment("При включении и смене каталога индекса обновляет ссылку в корневом AGENTS.md.")
+            }
         }
         if (!setup) row {
-            button("Скопировать ссылку для AGENTS.md") { copyRules() }
+            button("Копировать ссылку") { copyRules() }
             button("Добавить ссылку") {
                 if (Messages.showYesNoDialog(
                         project, "Добавить или обновить ссылку на инструкции Graphify в корневом AGENTS.md?",
@@ -75,12 +88,12 @@ internal class GraphifyIndexFields(
         }
     }
 
-    fun scopesEdited(): Boolean = entries(roots) != baselineRoots || entries(deep) != baselineDeep || exclusions.text != baselineExclusions
+    fun scopesEdited(): Boolean = entries(roots) != baselineRoots || entries(deep) != baselineDeep || entries(exclusions) != baselineExclusions
 
     fun reset() {
         replacePaths(roots, baselineRoots)
         replacePaths(deep, baselineDeep)
-        exclusions.text = baselineExclusions
+        replacePaths(exclusions, baselineExclusions)
         val request = ++sequence
         val path = directory.text.trim()
         graphify.configureIndex(path, JsonObject()) { result ->
@@ -104,7 +117,7 @@ internal class GraphifyIndexFields(
     fun setupRequest() = request(save = true, write = writeAutomatically.isSelected).apply {
         add("include_roots", toJson(entries(roots)))
         add("deep_roots", toJson(entries(deep)))
-        add("exclude", lines(exclusions.text))
+        add("exclude", toJson(entries(exclusions)))
     }
 
     private fun copyRules() {
@@ -131,21 +144,17 @@ internal class GraphifyIndexFields(
         if (save && scopesEdited()) {
             add("include_roots", toJson(entries(roots)))
             add("deep_roots", toJson(entries(deep)))
-            add("exclude", lines(exclusions.text))
+            add("exclude", toJson(entries(exclusions)))
         }
     }
 
     private fun populate(result: JsonObject) {
         baselineRoots = result["include_roots"].asJsonArray.map { it.asString }
         baselineDeep = result.getAsJsonArray("deep_roots")?.map { it.asString }.orEmpty()
-        baselineExclusions = result["exclude"].asJsonArray.joinToString("\n") { it.asString }
+        baselineExclusions = result["exclude"].asJsonArray.map { it.asString }
         replacePaths(roots, baselineRoots)
         replacePaths(deep, baselineDeep)
-        exclusions.text = baselineExclusions
-    }
-
-    private fun lines(text: String) = JsonArray().apply {
-        text.lineSequence().map(String::trim).filter(String::isNotEmpty).forEach { add(it) }
+        replacePaths(exclusions, baselineExclusions)
     }
 
     private fun chooseFolders(multiple: Boolean): List<String> {
@@ -164,7 +173,7 @@ internal class GraphifyIndexFields(
         }
     }
 
-    private fun addFolders(list: JBList<String>) {
+    private fun addFolders(list: JBTable) {
         val selected = chooseFolders(true)
         if (selected.isEmpty()) return
         val old = entries(list)
@@ -172,19 +181,78 @@ internal class GraphifyIndexFields(
             + selected).distinct())
     }
 
-    private fun removeFolders(list: JBList<String>) = replacePaths(list, entries(list) - list.selectedValuesList.toSet())
+    private fun removeFolders(list: JBTable) = replacePaths(list, entries(list).filterIndexed { index, _ -> !list.isRowSelected(index) })
 
-    private fun pathList(paths: List<String>) = JBList<String>(DefaultListModel()).apply {
-        visibleRowCount = 3
-        replacePaths(this, paths)
+    private fun pathEditor(list: JBTable, addLabel: String, add: () -> Unit) =
+        ToolbarDecorator.createDecorator(list)
+            .setAddAction { add() }
+            .setAddActionName(addLabel)
+            .setRemoveAction { removeFolders(list) }
+            .setRemoveActionName("Убрать выбранные")
+            .disableUpDownActions()
+            .createPanel().apply {
+                preferredSize = JBUI.size(390, 104)
+            }
+
+    private fun pathList(paths: List<String>): JBTable {
+        val tableModel = object : DefaultTableModel(arrayOf("Путь", ""), 0) {
+            override fun isCellEditable(row: Int, column: Int) = false
+        }
+        return JBTable(tableModel).apply {
+            setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION)
+            columnSelectionAllowed = false
+            tableHeader.reorderingAllowed = false
+            emptyText.text = "Нет записей"
+            rowHeight = maxOf(rowHeight, JBUI.scale(22))
+            columnModel.getColumn(0).cellRenderer = object : DefaultTableCellRenderer() {
+                override fun setValue(value: Any?) {
+                    val path = value as? String ?: return super.setValue(value)
+                    super.setValue(when {
+                        path.startsWith("@dir:") -> path.removePrefix("@dir:") + "/"
+                        path.startsWith("@file:") -> path.removePrefix("@file:")
+                        else -> path
+                    })
+                }
+            }
+            columnModel.getColumn(1).apply {
+                maxWidth = JBUI.scale(28)
+                preferredWidth = maxWidth
+                cellRenderer = DefaultTableCellRenderer().apply {
+                    horizontalAlignment = javax.swing.SwingConstants.CENTER
+                    icon = AllIcons.Actions.Close
+                    toolTipText = "Убрать путь"
+                }
+            }
+            val closeAction = object : MouseAdapter() {
+                override fun mouseClicked(event: MouseEvent) {
+                    val row = rowAtPoint(event.point)
+                    if (row >= 0 && columnAtPoint(event.point) == 1 &&
+                        SwingUtilities.isLeftMouseButton(event) && event.clickCount == 1) {
+                        tableModel.removeRow(row)
+                    }
+                }
+
+                override fun mouseMoved(event: MouseEvent) {
+                    cursor = if (rowAtPoint(event.point) >= 0 && columnAtPoint(event.point) == 1)
+                        Cursor.getPredefinedCursor(Cursor.HAND_CURSOR) else Cursor.getDefaultCursor()
+                }
+
+                override fun mouseExited(event: MouseEvent) {
+                    cursor = Cursor.getDefaultCursor()
+                }
+            }
+            addMouseListener(closeAction)
+            addMouseMotionListener(closeAction)
+            replacePaths(this, paths)
+        }
     }
 
-    private fun entries(list: JBList<String>) = (0 until list.model.size).map(list.model::getElementAt)
+    private fun entries(table: JBTable) = (0 until table.rowCount).map { table.getValueAt(it, 0) as String }
 
-    private fun replacePaths(list: JBList<String>, paths: List<String>) {
-        (list.model as DefaultListModel<String>).apply {
-            clear()
-            paths.forEach(::addElement)
+    private fun replacePaths(table: JBTable, paths: List<String>) {
+        (table.model as DefaultTableModel).apply {
+            rowCount = 0
+            paths.forEach { addRow(arrayOf(it, null)) }
         }
     }
 

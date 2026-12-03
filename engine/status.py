@@ -15,15 +15,21 @@ def git(root, *args):
 
 
 def scope_exclusions(scope):
-    patterns = scope.get("exclude", [])
-    return ([p for p in patterns if not p.startswith("@file:")],
-            {Path(p.removeprefix("@file:")) for p in patterns if p.startswith("@file:")})
+    entries = scope.get("exclude", [])
+    patterns = [entry for entry in entries if not entry.startswith(("@file:", "@dir:"))]
+    files = {Path(entry.removeprefix("@file:")) for entry in entries if entry.startswith("@file:")}
+    directories = {Path(entry.removeprefix("@dir:")) for entry in entries if entry.startswith("@dir:")}
+    return patterns, files, directories
+
+
+def explicitly_excluded(path, files, directories):
+    return path in files or any(path.is_relative_to(directory) for directory in directories)
 
 
 def visible_changes(root, paths, scope, raw):
-    patterns, exact = scope_exclusions(scope)
+    patterns, files, directories = scope_exclusions(scope)
     names = [root / path for name in raw.split(b"\0") if name and name != b"AGENTS.md"
-             if (path := Path(os.fsdecode(name))) not in exact]
+             if not explicitly_excluded(path := Path(os.fsdecode(name)), files, directories)]
     if not names:
         return False
     try:

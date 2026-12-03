@@ -70,6 +70,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     private var setupOffered = false
     private var setupHint: Notification? = null
     private var autoAttempt: String? = null
+    private var autoRetryAfter: Long? = null
     private var operationJob: Job? = null
     private val operationText = MutableStateFlow("")
     val operationStatus = operationText.asStateFlow()
@@ -355,6 +356,10 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 } else null
                 val result = GraphifyRunner.execute(project, root, out, config, operation, data, onProgress = progressCallback)
                 val state = result["state"].asString
+                if (!showResult && operation == "update-code" && (state == "busy" || state == "dirty")) {
+                    autoAttempt = null
+                    autoRetryAfter = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+                }
                 val message = when (state) {
                     "updated" -> if (updatingDocuments) "Документов добавлено в индекс: ${result["indexed"]?.asInt ?: 0}."
                         else "Индекс обновлён."
@@ -449,6 +454,12 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         }
     }
 
+    fun autoUpdateChanged() {
+        autoAttempt = null
+        autoRetryAfter = null
+        refreshNow()
+    }
+
     fun refreshNow() {
         refreshRequests.trySend(Unit)
     }
@@ -493,10 +504,15 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 }
                 lastKey = key
             }
-            if (!snapshot.canUpdateCode) autoAttempt = null
-            if (project.service<GraphifySettings>().autoUpdate && snapshot.canUpdateCode &&
-                autoAttempt != snapshot.notificationKey && operationJob?.isCompleted != false) {
+            if (!snapshot.canUpdateCode) {
+                autoAttempt = null
+                autoRetryAfter = null
+            }
+            if (settings.autoUpdate && snapshot.canUpdateCode && !operationRunning.value &&
+                autoAttempt != snapshot.notificationKey && operationJob?.isCompleted != false &&
+                autoRetryAfter?.let { System.nanoTime() - it < 0 } != true) {
                 autoAttempt = snapshot.notificationKey
+                autoRetryAfter = null
                 run("update-code", showResult = false)
             }
         }

@@ -434,6 +434,25 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.git("commit", "-qam", "change excluded source")
         self.assertEqual(self.run_operation("check")["state"], "current")
 
+    def test_folder_exclusion_is_project_relative_and_covers_nested_changes(self):
+        excluded = self.root / "src" / "generated" / "nested" / "ignored.php"
+        included = self.root / "other" / "generated" / "kept.php"
+        for file in (excluded, included):
+            file.parent.mkdir(parents=True)
+            file.write_text(f"<?php\nfunction {file.stem}() {{}}\n")
+        self.git("add", "src", "other")
+        self.git("commit", "-qm", "add generated folders")
+        (self.out / "scope.json").write_text(json.dumps({
+            "include_roots": ["src", "other"], "exclude": ["@dir:src/generated"],
+        }))
+        self.assertEqual(self.run_operation("rebuild")["state"], "updated")
+        graph = (self.out / "graph.json").read_text()
+        self.assertNotIn("ignored.php", graph)
+        self.assertIn("kept.php", graph)
+        excluded.write_text("<?php\nfunction ignoredChanged() {}\n")
+        self.git("commit", "-qam", "change excluded folder")
+        self.assertEqual(self.run_operation("check")["state"], "current")
+
     def test_export_is_isolated_from_active_index(self):
         self.run_operation("rebuild")
         html = self.out / "graph.html"

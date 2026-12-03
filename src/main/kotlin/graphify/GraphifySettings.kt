@@ -15,6 +15,8 @@ import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.EditorNotificationPanel
 import com.intellij.ui.InlineBanner
 import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.RowLayout
+import com.intellij.ui.dsl.builder.columns
 import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.panel
@@ -129,7 +131,8 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
         val pythonField = com.intellij.ui.components.JBTextField(32)
         var token: javax.swing.JPasswordField? = null
         val urlField = com.intellij.ui.components.JBTextField(28)
-        val modelField = com.intellij.openapi.ui.ComboBox<String>().apply { isEditable = true }
+        val modelField = com.intellij.ui.components.JBTextField(28)
+        val autoUpdate = com.intellij.ui.components.JBCheckBox("Автоматически обновлять индекс кода")
         val keyStatus = com.intellij.ui.components.JBLabel()
         val feedbackPanel = InlineBanner("").apply { isVisible = false }
         fun showFeedback(message: String, error: Boolean = false) {
@@ -147,7 +150,7 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
             graphify.checkSavedToken(url) { saved ->
                 if (url != urlField.text.trim()) return@checkSavedToken
                 keyStatus.text = when (saved) {
-                    true -> "Ключ сохранён в PasswordSafe"
+                    true -> "••••••••  Ключ сохранён в PasswordSafe"
                     false -> "Для этого адреса ключ не сохранён"
                     null -> "Хранилище ключей недоступно"
                 }
@@ -157,15 +160,12 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
         val keyTimer = javax.swing.Timer(350) { refreshKeyStatus() }.apply { isRepeats = false }
         urlField.document.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
-                val selected = modelField.editor.item
-                modelField.model = javax.swing.DefaultComboBoxModel()
-                modelField.editor.item = selected
                 feedbackPanel.isVisible = false
                 keyTimer.restart()
             }
         })
         var checking = false
-        fun selectedModel() = modelField.editor.item?.toString()?.trim().orEmpty()
+        fun selectedModel() = modelField.text.trim()
         fun checkProvider(loadModels: Boolean) {
             if (checking) return
             val url = urlField.text.trim()
@@ -183,46 +183,58 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                     showFeedback(providerError(result), error = true)
                 } else if (loadModels) {
                     val models = result["models"].asJsonArray.map { it.asString }
-                    val previous = selectedModel()
-                    modelField.model = javax.swing.DefaultComboBoxModel(models.toTypedArray())
-                    modelField.selectedItem = previous.takeIf { it in models }
-                    modelField.editor.item = previous.takeIf { it in models }.orEmpty()
-                    showFeedback("Доступно моделей: ${models.size}. Выберите модель в списке выше.")
+                    if (models.isEmpty()) {
+                        showFeedback("Сервер вернул пустой список моделей.", error = true)
+                    } else {
+                        feedbackPanel.isVisible = false
+                        val available = models.toTypedArray()
+                        Messages.showChooseDialog(
+                            project, "Модели, доступные на указанном сервере", "Выбор модели Graphify", null,
+                            available, selectedModel().takeIf(models::contains) ?: models.first(),
+                        ).takeIf { it in models.indices }?.let { modelField.text = available[it] }
+                    }
                 } else {
                     showFeedback("Проверка прошла. Модель ответила на тестовый запрос.")
                 }
             }
         }
         return panel {
-            group("Индекс проекта и правила для агентов") {
+            group("Область индексации") {
                 indexFields.rows(this)
+            }
+            group("Обновления и уведомления") {
+                row {
+                    cell(autoUpdate)
+                        .comment("После коммита обновляет индекс кода, когда в области сканирования нет незакоммиченных изменений.")
+                }
+                row {
+                    checkBox("Уведомлять, когда граф требует обновления")
+                        .bindSelected(settings::notificationsEnabled)
+                        .comment("Сообщает об изменениях в индексируемой области.")
+                }
+                row {
+                    checkBox("Предлагать настройку при открытии проекта")
+                        .bindSelected(settings::onboardingEnabled)
+                        .comment("Показывает приглашение к мастеру для нового проекта.")
+                }
+            }
+            group("Резервные копии индекса") {
+                row("Хранить копий:") {
+                    textField().columns(5).bindText(settings::backupRetention)
+                        .comment("От 1 до 100. Копии позволяют вернуть прежний граф и отчёт через историю индекса в окне Graphify. " +
+                            "При создании новой копии старые удаляются сверх лимита.")
+                        .validationOnApply {
+                            if (it.text.trim().toIntOrNull() in 1..100) null else error("Введите число от 1 до 100.")
+                        }
+                }.layout(RowLayout.PARENT_GRID)
+            }
+            group("Инструкции для агентов") {
+                indexFields.agentRows(this)
                 row {
                     checkBox("Проверять обновления навыка на GitHub").bindSelected(settings::skillUpdateChecks)
-                        .comment("Проверка касается инструкций для агентов. Версия движка и плагина обновляются отдельно.")
+                        .comment("Навык обновляется отдельно от движка и плагина.")
                 }
-                row { button("Проверить обновления навыка") { graphify.checkSkillRelease() } }
-            }
-            row {
-                checkBox("Уведомлять, когда граф требует обновления")
-                    .bindSelected(settings::notificationsEnabled)
-                    .comment("Сообщает об изменениях в индексируемой области.")
-            }
-            row {
-                checkBox("Предлагать настройку Graphify при открытии проекта")
-                    .bindSelected(settings::onboardingEnabled)
-                    .comment("Показывает приглашение к мастеру в проекте без настроенного индекса.")
-            }
-            row {
-                checkBox("Автоматически обновлять индекс кода")
-                    .bindSelected(settings::autoUpdate)
-                    .comment("Обновление запускается при чистом рабочем дереве в области индексации.")
-            }
-            row("Хранить версий индекса:") {
-                textField().bindText(settings::backupRetention)
-                    .comment("От 1 до 100. Лимит применяется при создании следующей копии.")
-                    .validationOnApply {
-                        if (it.text.trim().toIntOrNull() in 1..100) null else error("Введите число от 1 до 100.")
-                    }
+                row { button("Проверить навык") { graphify.checkSkillRelease() } }
             }
             group("Локальный исполнитель") {
                 row("Python с Graphify:") {
@@ -253,7 +265,7 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                 }
 
                 row("URL API:") {
-                    cell(urlField).align(AlignX.FILL).resizableColumn().bindText(settings::providerUrl)
+                    cell(urlField).bindText(settings::providerUrl)
                         .comment("OpenAI-совместимый HTTPS URL. Пустое поле оставляет режим «Только код».")
                         .validationOnApply {
                             val text = it.text.trim()
@@ -262,34 +274,10 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                                 uri.userInfo == null && uri.query == null && uri.fragment == null) null
                             else error("Укажите HTTPS URL API без учётных данных или параметров.")
                         }
-                }
+                }.layout(RowLayout.PARENT_GRID)
                 row("Ключ API:") {
-                    passwordField().also { token = it.component }.align(AlignX.FILL).resizableColumn()
-                        .comment("Введите ключ для подключения или замены. Сохранённый ключ остаётся в хранилище PhpStorm.")
-                }
-                row("Хранилище:") { cell(keyStatus).align(AlignX.FILL).resizableColumn() }
-                row("Модель:") {
-                    cell(modelField).align(AlignX.FILL).resizableColumn()
-                        .comment("Используется для анализа документов, Deep и именования групп. «Загрузить модели» запрашивает список у API.")
-                }
-                row("Тайм-аут запроса, с:") {
-                    textField().align(AlignX.FILL).resizableColumn().bindText(settings::providerTimeout)
-                        .comment("Предел ожидания одного ответа. Очередь продолжит обработку других файлов после ошибки.")
-                        .validationOnApply {
-                        if (it.text.trim().toIntOrNull() in 1..600) null else error("От 1 до 600 секунд.")
-                    }
-                }
-                row("Параллельные запросы:") {
-                    textField().align(AlignX.FILL).resizableColumn().bindText(settings::providerConcurrency)
-                        .comment("Сколько запросов может выполняться одновременно. Уменьшите при ограничениях провайдера.")
-                        .validationOnApply {
-                        if (it.text.trim().toIntOrNull() in 1..8) null else error("От 1 до 8 запросов.")
-                    }
-                }
-                row {
-                    button("Загрузить модели") { checkProvider(loadModels = true) }
-                    button("Проверить модель") { checkProvider(loadModels = false) }
-                    button("Удалить сохранённый ключ") {
+                    cell(keyStatus)
+                    button("Удалить ключ") {
                         val endpoint = urlField.text.trim()
                         if (endpoint.isNotBlank() && Messages.showYesNoDialog(
                                 project, "Удалить ключ для указанного адреса API?", "Graphify", null
@@ -300,14 +288,38 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                             }
                         }
                     }
-                }
+                }.layout(RowLayout.PARENT_GRID)
+                row("Новый ключ:") {
+                    passwordField().columns(28).also { token = it.component }
+                        .comment("Заполните это поле, чтобы сохранить или заменить ключ при применении настроек.")
+                }.layout(RowLayout.PARENT_GRID)
+                row("Модель:") {
+                    cell(modelField)
+                        .comment("Используется для документации, Deep и названий групп.")
+                    button("Выбрать модель…") { checkProvider(loadModels = true) }
+                }.layout(RowLayout.PARENT_GRID)
+                row("Тайм-аут, с:") {
+                    textField().columns(5).bindText(settings::providerTimeout)
+                        .comment("Предел ожидания ответа. После ошибки очередь продолжит обработку других файлов.")
+                        .validationOnApply {
+                            if (it.text.trim().toIntOrNull() in 1..600) null else error("От 1 до 600 секунд.")
+                        }
+                }.layout(RowLayout.PARENT_GRID)
+                row("Параллельные запросы:") {
+                    textField().columns(5).bindText(settings::providerConcurrency)
+                        .comment("Сколько запросов может выполняться одновременно.")
+                        .validationOnApply {
+                            if (it.text.trim().toIntOrNull() in 1..8) null else error("От 1 до 8 запросов.")
+                        }
+                }.layout(RowLayout.PARENT_GRID)
+                row { button("Проверить модель") { checkProvider(loadModels = false) } }
                 row { cell(feedbackPanel).align(AlignX.FILL).resizableColumn() }
             }
             onIsModified {
                 indexFields.scopesEdited() || settings.indexDirectory != indexFields.directory.text.trim() ||
                     settings.syncAgentRules != indexFields.writeAutomatically.isSelected
             }
-            onIsModified { selectedModel() != settings.providerModel }
+            onIsModified { selectedModel() != settings.providerModel || autoUpdate.isSelected != settings.autoUpdate }
             onIsModified { token?.password?.let { value ->
                 value.isNotEmpty().also { value.fill('\u0000') }
             } ?: false }
@@ -316,8 +328,8 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                 indexFields.writeAutomatically.isSelected = settings.syncAgentRules
                 indexFields.reset()
                 token?.text = ""
-                modelField.model = javax.swing.DefaultComboBoxModel()
-                modelField.editor.item = settings.providerModel
+                modelField.text = settings.providerModel
+                autoUpdate.isSelected = settings.autoUpdate
                 feedbackPanel.isVisible = false
                 refreshKeyStatus()
             }
@@ -326,15 +338,15 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                 if (relativeIndexPath(directory) == null) {
                     throw com.intellij.openapi.options.ConfigurationException("Укажите каталог индекса внутри проекта.")
                 }
-                val indexChanged = directory != settings.indexDirectory || indexFields.scopesEdited() ||
-                    settings.syncAgentRules != indexFields.writeAutomatically.isSelected
-                if (indexChanged) {
-                    val sync = indexFields.writeAutomatically.isSelected
-                    indexFields.apply {
-                        settings.indexDirectory = directory
-                        settings.syncAgentRules = sync
-                    }
+                val scopeChanged = directory != settings.indexDirectory || indexFields.scopesEdited()
+                val sync = indexFields.writeAutomatically.isSelected
+                val enableSync = sync && !settings.syncAgentRules
+                settings.syncAgentRules = sync
+                if (scopeChanged || enableSync) {
+                    indexFields.apply { settings.indexDirectory = directory }
                 }
+                val autoUpdateChanged = autoUpdate.isSelected != settings.autoUpdate
+                settings.autoUpdate = autoUpdate.isSelected
                 settings.providerModel = selectedModel()
                 token?.password?.let {
                     if (it.isNotEmpty()) graphify.storeToken(urlField.text.trim(), String(it)) { stored ->
@@ -344,7 +356,7 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                     it.fill('\u0000')
                 }
                 token?.text = ""
-                graphify.refreshNow()
+                if (autoUpdateChanged) graphify.autoUpdateChanged() else graphify.refreshNow()
             }
         }
     }

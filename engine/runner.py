@@ -20,7 +20,7 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
-from status import check, git, repository_for_scope, scoped_diff, scope_exclusions, visible_changes, working_changes
+from status import check, explicitly_excluded, git, repository_for_scope, scoped_diff, scope_exclusions, visible_changes, working_changes
 
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "documents-queue.json", "graph.json")
@@ -188,14 +188,16 @@ def read_scope(root, out, *, require_existing=True):
 
 def scan(root, out, paths, scope):
     from graphify.detect import detect
-    patterns, exact = scope_exclusions(scope)
+    patterns, exact, directories = scope_exclusions(scope)
     scans = [detect(root / path, cache_root=out, extra_excludes=patterns)
-             for path in paths if (root / path).is_dir()]
-    if exact:
-        excluded = {root / path for path in exact}
+             for path in paths if (root / path).is_dir()
+             and not explicitly_excluded(Path(path), exact, directories)]
+    if exact or directories:
         for result in scans:
             for category, files in result["files"].items():
-                result["files"][category] = [file for file in files if Path(file) not in excluded]
+                result["files"][category] = [
+                    file for file in files if not explicitly_excluded(Path(file).relative_to(root), exact, directories)
+                ]
     return scans
 
 
