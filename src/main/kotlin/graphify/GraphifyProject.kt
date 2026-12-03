@@ -75,6 +75,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
     val operationStatus = operationText.asStateFlow()
     private val operationRunning = MutableStateFlow(false)
     val busy = operationRunning.asStateFlow()
+    var documentsRunning = false
+        private set
 
     fun runIndexAction(action: IndexAction) {
         if (action == IndexAction.SETUP) showGraphifySetup(project, this)
@@ -327,8 +329,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         val settings = project.service<GraphifySettings>()
         val out = settings.indexPath(root) ?: return
         val config = settings.state
-        operationRunning.value = true
         val updatingDocuments = operation == "update-docs"
+        documentsRunning = updatingDocuments
+        operationRunning.value = true
         operationText.value = when (operation) {
             "update-docs", "document-queue" -> "Документы: поиск файлов в области индексации…"
             else -> "Graphify выполняет операцию…"
@@ -370,6 +373,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "removed" -> "Индекс перемещён в резервную копию."
                     "restored" -> "Индекс восстановлен."
                     "failed" -> when (val reason = result["error"]?.asString) {
+                        "report-provider" -> "В настройках Graphify укажите URL API, модель и ключ."
+                        "report-labeling" -> "Провайдер не вернул названия групп. Отчёт сохранён без изменений."
+                        "no-deep-roots" -> "Выберите области Deep в настройках Graphify."
                         "ast-failed-sources" -> astFailureMessage(result)
                         "svg-dependency" -> "Для экспорта SVG установите matplotlib в Python исполнителя."
                         else -> "Операция завершилась ошибкой. ${reason.orEmpty()}"
@@ -408,6 +414,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 if (showResult) Messages.showErrorDialog(project, operationText.value, "Graphify")
             } finally {
                 if (operationJob == kotlin.coroutines.coroutineContext[Job] || operationJob == null) {
+                    documentsRunning = false
                     operationRunning.value = false
                 }
                 refreshNow()

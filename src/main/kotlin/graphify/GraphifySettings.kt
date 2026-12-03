@@ -198,16 +198,19 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                 indexFields.rows(this)
                 row {
                     checkBox("Проверять обновления навыка на GitHub").bindSelected(settings::skillUpdateChecks)
+                        .comment("Проверка касается инструкций для агентов. Версия движка и плагина обновляются отдельно.")
                 }
                 row { button("Проверить обновления навыка") { graphify.checkSkillRelease() } }
             }
             row {
                 checkBox("Уведомлять, когда граф требует обновления")
                     .bindSelected(settings::notificationsEnabled)
+                    .comment("Сообщает об изменениях в индексируемой области.")
             }
             row {
                 checkBox("Предлагать настройку Graphify при открытии проекта")
                     .bindSelected(settings::onboardingEnabled)
+                    .comment("Показывает приглашение к мастеру в проекте без настроенного индекса.")
             }
             row {
                 checkBox("Автоматически обновлять индекс кода")
@@ -265,14 +268,21 @@ internal class GraphifyConfigurable(private val project: Project) : BoundConfigu
                         .comment("Введите ключ для подключения или замены. Сохранённый ключ остаётся в хранилище PhpStorm.")
                 }
                 row("Хранилище:") { cell(keyStatus).align(AlignX.FILL).resizableColumn() }
-                row("Модель:") { cell(modelField).align(AlignX.FILL).resizableColumn() }
+                row("Модель:") {
+                    cell(modelField).align(AlignX.FILL).resizableColumn()
+                        .comment("Используется для анализа документов, Deep и именования групп. «Загрузить модели» запрашивает список у API.")
+                }
                 row("Тайм-аут запроса, с:") {
-                    textField().align(AlignX.FILL).resizableColumn().bindText(settings::providerTimeout).validationOnApply {
+                    textField().align(AlignX.FILL).resizableColumn().bindText(settings::providerTimeout)
+                        .comment("Предел ожидания одного ответа. Очередь продолжит обработку других файлов после ошибки.")
+                        .validationOnApply {
                         if (it.text.trim().toIntOrNull() in 1..600) null else error("От 1 до 600 секунд.")
                     }
                 }
                 row("Параллельные запросы:") {
-                    textField().align(AlignX.FILL).resizableColumn().bindText(settings::providerConcurrency).validationOnApply {
+                    textField().align(AlignX.FILL).resizableColumn().bindText(settings::providerConcurrency)
+                        .comment("Сколько запросов может выполняться одновременно. Уменьшите при ограничениях провайдера.")
+                        .validationOnApply {
                         if (it.text.trim().toIntOrNull() in 1..8) null else error("От 1 до 8 запросов.")
                     }
                 }

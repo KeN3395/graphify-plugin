@@ -84,6 +84,7 @@ internal fun showGraphifySetup(project: Project, graphify: GraphifyProject) {
                     state == "dirty" -> "В области индексации есть незакоммиченные изменения."
                     state == "busy" -> "Индекс занят другой операцией."
                     result["error"]?.asString == "ast-failed-sources" -> astFailureMessage(result)
+                    result["error"]?.asString == "deep-outside-scope" -> "Выберите для Deep папки внутри области сканирования."
                     result["error"]?.asString == "agents-write" -> "Не удалось записать ссылку в AGENTS.md."
                     else -> result["detail"]?.takeUnless { it.isJsonNull }?.asString
                         ?: "Проверьте каталог индекса, область сканирования и окружение Graphify."

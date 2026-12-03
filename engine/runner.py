@@ -8,6 +8,7 @@ from importlib.metadata import version
 import hashlib
 from datetime import datetime, timezone
 import uuid
+from unicodedata import normalize
 import json
 import os
 import re
@@ -24,7 +25,7 @@ from status import check, git, repository_for_scope, scoped_diff, scope_exclusio
 ARTIFACTS = ("manifest.json", "graph.html", "GRAPH_REPORT.md", ".graphify_labels.json",
              "needs_update", "documents-queue.json", "graph.json")
 OPERATIONS = ("check", "scope", "save-scope", "index-settings", "setup-project", "skill-release", "skill-update", "document-queue", "update-code", "update-docs",
-              "test-provider", "provider-models", "backups", "prune-backups", "initialize", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster")
+              "test-provider", "provider-models", "backups", "prune-backups", "initialize", "rebuild", "remove", "restore", "nodes", "navigate", "export", "mcp", "recluster", "report-preview", "report-review", "label-report")
 
 
 class Cancelled(BaseException):
@@ -230,13 +231,24 @@ def document_queue(root, documents, manifest):
     }
 
 
-def pending_documents(scans, tracked, root, out):
+def in_deep_scope(root, file, deep_roots):
+    return any(file.is_relative_to(root / entry) for entry in deep_roots)
+
+
+def document_candidates(scans, tracked, root):
+    return ({Path(f) for item in scans for f in item["files"]["document"]} & tracked) - {root / "AGENTS.md"}
+
+
+def pending_documents(scans, tracked, root, out, deep_roots=()):
     from graphify.detect import classify_manifest_files, load_manifest
 
-    docs = ({Path(f) for item in scans for f in item["files"]["document"]} & tracked) - {root / "AGENTS.md"}
+    docs = document_candidates(scans, tracked, root)
     manifest = load_manifest(str(out / "manifest.json"), root=root)
     dirty, _ = classify_manifest_files({"document": sorted(map(str, docs))}, manifest, kind="semantic")
-    ordered = sorted(map(Path, dirty["document"]), key=document_order)
+    pending = set(map(Path, dirty["document"]))
+    pending.update(file for file in docs if in_deep_scope(root, file, deep_roots)
+                   and manifest.get(str(file), {}).get("semantic_mode") != "deep")
+    ordered = sorted(pending, key=document_order)
     return [file for file in ordered if document_size(file) != 0], manifest
 
 
@@ -281,12 +293,13 @@ def openai_available():
 SEMANTIC_GROUPS = ("nodes", "edges", "hyperedges")
 
 
-def document_checkpoint(root, out, document, profile):
+def document_checkpoint(root, out, document, profile, deep=False):
     relative = str(document.relative_to(root))
     name = hashlib.sha256(os.fsencode(relative)).hexdigest() + ".json"
     with document.open("rb") as contents:
         digest = hashlib.file_digest(contents, "sha256").hexdigest()
-    return out / "cache" / "document-checkpoints", name, [1, profile, relative, digest]
+    directory = "document-checkpoints-deep" if deep else "document-checkpoints"
+    return out / "cache" / directory, name, [1, profile, relative, digest]
 
 
 def complete_document(root, document, result):
@@ -318,22 +331,25 @@ def read_document_checkpoint(root, document, checkpoint):
     return None
 
 
-def queue_without_checkpoints(root, out, documents, manifest):
+def documents_without_checkpoints(root, out, documents, deep_roots=()):
     profile = document_profile()
-    directory = out / "cache" / "document-checkpoints"
-    if not directory.is_dir():
-        return document_queue(root, documents, manifest)
+    if not any((out / "cache" / name).is_dir() for name in ("document-checkpoints", "document-checkpoints-deep")):
+        return documents
+
     def has_checkpoint(file):
         try:
-            return read_document_checkpoint(root, file, document_checkpoint(root, out, file, profile)) is not None
+            return read_document_checkpoint(root, file, document_checkpoint(root, out, file, profile, in_deep_scope(root, file, deep_roots))) is not None
         except OSError:
             return False
 
-    remaining = [file for file in documents if not has_checkpoint(file)]
-    return document_queue(root, remaining, manifest)
+    return [file for file in documents if not has_checkpoint(file)]
 
 
-def extract_documents(root, out, documents, attempt, progress=lambda stage: None, checkpointed=lambda file: None):
+def queue_without_checkpoints(root, out, documents, manifest, deep_roots=()):
+    return document_queue(root, documents_without_checkpoints(root, out, documents, deep_roots), manifest)
+
+
+def extract_documents(root, out, documents, attempt, progress=lambda stage: None, checkpointed=lambda file: None, deep_roots=()):
     if not documents:
         return None
     base = urlsplit(os.environ.get("OPENAI_BASE_URL", ""))
@@ -384,7 +400,7 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
 
     for document in documents:
         try:
-            checkpoint = document_checkpoint(root, out, document, profile)
+            checkpoint = document_checkpoint(root, out, document, profile, in_deep_scope(root, document, deep_roots))
         except OSError:
             fail(document, ["local-io"])
             continue
@@ -401,6 +417,7 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
         result = extract_corpus_parallel(
             [document], backend="openai", api_key=key, model=model, root=root, cache_root=out,
             chunk_size=1, token_budget=None, max_retry_depth=0, max_concurrency=1,
+            deep_mode=in_deep_scope(root, document, deep_roots),
         )
         return result, counts
 
@@ -434,7 +451,7 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                         fail(document, reasons or ["provider-error"])
                         continue
                     try:
-                        if document_checkpoint(root, out, document, profile)[2] != identity:
+                        if document_checkpoint(root, out, document, profile, in_deep_scope(root, document, deep_roots))[2] != identity:
                             fail(document, ["file-changed"])
                             continue
                         directory.mkdir(parents=True, exist_ok=True)
@@ -460,6 +477,32 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
             for group in SEMANTIC_GROUPS:
                 combined[group].extend(details.get(group, []))
     return {**combined, **tokens}, set(completed)
+
+
+def report_connections(graph, communities):
+    from graphify.analyze import surprising_connections
+
+    connections = surprising_connections(graph, communities)
+    node_ids = {}
+    for node, attrs in graph.nodes(data=True):
+        node_ids.setdefault((attrs.get("label", node), attrs.get("source_file", "")), []).append(node)
+    for connection in connections:
+        source, target = (
+            node_ids.get((connection[role], source_file), [])
+            for role, source_file in zip(("source", "target"), connection["source_files"])
+        )
+        if len(source) != 1 or len(target) != 1:
+            continue
+        src, dst = source[0], target[0]
+        connection.update(source_id=src, target_id=dst)
+        between = graph.get_edge_data(src, dst) or {}
+        scores = {attrs["confidence_score"] for attrs in (between.values() if graph.is_multigraph() else [between])
+                  if attrs.get("relation") == connection["relation"]
+                  and attrs.get("confidence", "EXTRACTED") == connection["confidence"]
+                  and isinstance(attrs.get("confidence_score"), (float, int))}
+        if len(scores) == 1:
+            connection["confidence_score"] = next(iter(scores))
+    return connections
 
 
 def check_knowledge_sources(root, out, scope):
@@ -547,8 +590,8 @@ def enrich_graph_html(path, graph, communities, aggregate):
     path.write_text(html, encoding="utf-8")
 
 
-def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progress=lambda stage: None):
-    from graphify.analyze import god_nodes, surprising_connections, suggest_questions
+def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progress=lambda stage: None, deep_only=False, label_report=False):
+    from graphify.analyze import god_nodes, suggest_questions
     from graphify.build import _is_ast_tier, build_merge
     from graphify.cluster import cluster, label_communities_by_hub, remap_communities_to_previous, score_all
     from graphify.detect import save_manifest
@@ -576,8 +619,10 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
     scans = scan(root, out, paths, scope)
     tracked = {repo / os.fsdecode(f) for f in git(repo, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
     eligible = {Path(f) for item in scans for f in item["files"]["code"]} & tracked
-    documents, manifest_rows = pending_documents(scans, tracked, root, out)
-    queue = queue_without_checkpoints(root, out, documents, manifest_rows)
+    deep_roots = scope.get("deep_roots", [])
+    documents, manifest_rows = pending_documents(scans, tracked, root, out, deep_roots)
+    waiting = set(documents_without_checkpoints(root, out, documents, deep_roots))
+    queue = document_queue(root, [file for file in documents if file in waiting], manifest_rows)
     changed_paths = set()
     if operation == "update-code" and indexed != head:
         changed_paths = {root / os.fsdecode(f) for f in scoped_diff(root, repo, paths, indexed, head).split(b"\0") if f}
@@ -593,16 +638,22 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
     refreshed = set()
     remaining = set(documents)
     if attempt is not None:
-        attempt["queued"] = len(documents)
-        attempt["files"] = document_paths(root, documents[:2000])
+        selected = [file for file in documents if not deep_only or in_deep_scope(root, file, deep_roots)]
+        if deep_only and not deep_roots:
+            return {"state": "failed", "error": "no-deep-roots"}
+        if deep_only and not selected:
+            return {"state": "current", "documents": queue["count"]}
+        attempt["queued"] = len(selected)
+        attempt["files"] = document_paths(root, selected[:2000])
         write_document_state(out, "documents-queue.json", queue)
 
         def checkpointed(document):
             remaining.discard(document)
-            attempt["processed"] = len(documents) - len(remaining)
-            write_document_state(out, "documents-queue.json", document_queue(root, [file for file in documents if file in remaining], manifest_rows))
+            waiting.discard(document)
+            attempt["processed"] = sum(file not in remaining for file in selected)
+            write_document_state(out, "documents-queue.json", document_queue(root, [file for file in documents if file in waiting], manifest_rows))
 
-        extraction = extract_documents(root, out, documents, attempt, progress, checkpointed)
+        extraction = extract_documents(root, out, selected, attempt, progress, checkpointed, deep_roots)
         if extraction is not None:
             sem, refreshed = extraction
             progress("documents-publish")
@@ -669,7 +720,23 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
                 labels.setdefault(n["community"], name)
         labels = {cid: labels.get(cid, name) for cid, name in label_communities_by_hub(G, communities).items()}
         gods = god_nodes(G)
-        surprises = surprising_connections(G, communities)
+        surprises = report_connections(G, communities)
+        if label_report:
+            from graphify.llm import label_communities
+
+            if not all(os.environ.get(name) for name in ("OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_API_KEY")):
+                return {"state": "failed", "error": "report-provider"}
+            try:
+                named = label_communities(
+                    G, communities, backend="openai", model=os.environ["OPENAI_MODEL"],
+                    gods=gods, batch_size=40, max_concurrency=int(os.environ.get("GRAPHIFY_CONCURRENCY", "1")),
+                )
+            except Exception:
+                return {"state": "failed", "error": "report-labeling"}
+            generated = {cid: name for cid, name in named.items() if not re.fullmatch(r"Community \d+", name)}
+            if not generated:
+                return {"state": "failed", "error": "report-labeling"}
+            labels.update(generated)
         report = generate(
             G, communities, score_all(G, communities), labels, gods, surprises,
             {"files": {"code": sorted(map(str, eligible))}, "total_files": len(eligible),
@@ -708,11 +775,32 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
             if set(found["document"]) != set(map(str, refreshed)):
                 raise ValueError("Semantic result did not cover every document")
             save_manifest(found, manifest_path=str(manifest), root=root, kind="semantic")
-        if deleted_docs:
+        if refreshed or deleted_docs:
             rows = json.loads(manifest.read_text())
+            for file in refreshed:
+                rows[normalize("NFC", file.relative_to(root).as_posix())]["semantic_mode"] = (
+                    "deep" if in_deep_scope(root, file, deep_roots) else "standard"
+                )
             for path in deleted_docs:
                 rows.pop(str(Path(path).relative_to(root)), None)
             manifest.write_text(json.dumps(rows, ensure_ascii=False, indent=2))
+        from graphify.detect import load_manifest
+        exported = load_manifest(str(manifest), root=root)
+        candidates = document_candidates(scans, tracked, root)
+        staged_queue = queue_without_checkpoints(root, out, [file for file in documents if file in remaining], manifest_rows, deep_roots)
+        ready = len(remaining) - staged_queue["count"]
+        coverage = [
+            "## Покрытие индекса", "",
+            f"- Код с отметкой AST: {sum(bool(exported.get(str(f), {}).get('ast_hash')) for f in eligible)} из {len(eligible)} файлов.",
+            f"- Документы в области: {len(candidates)}. Пустых: {sum(document_size(f) == 0 for f in candidates)}.",
+            f"- Документы в опубликованной семантике: {sum(bool(exported.get(str(f), {}).get('semantic_hash')) for f in candidates)}.",
+            f"- Опубликованы в режиме Deep: {sum(exported.get(str(f), {}).get('semantic_mode') == 'deep' for f in candidates)}.",
+            f"- В очереди: {staged_queue['count']}. Готовы к записи в граф: {ready}.",
+            f"- Ошибки в последней попытке: {(attempt or {}).get('failed_file_count', 0)}."
+            if attempt is not None else "- Ход последней попытки и ошибки доступны во вкладке «Очередь».", "",
+        ]
+        first, separator, body = (staged / "GRAPH_REPORT.md").read_text().partition("\n\n")
+        (staged / "GRAPH_REPORT.md").write_text(first + separator + "\n".join(coverage) + "\n" + body)
         result = validate_graph(staged / "graph.json")
         ids = {node["id"] for node in result["nodes"]}
         if any(node["id"] not in ids for node in graph["nodes"] if retain_semantic(node)):
@@ -721,7 +809,6 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
             return {"state": "dirty"}
         if pending:
             (staged / "needs_update").touch()
-        staged_queue = queue_without_checkpoints(root, out, [file for file in documents if file in remaining], manifest_rows)
         write_document_state(staged, "documents-queue.json", staged_queue)
         if (out / "graph.json").is_file():
             backup_index(out)
@@ -745,6 +832,36 @@ def graph_tools(root, out, operation, data):
     graph_path = out / "graph.json"
     if not graph_path.is_file() or graph_path.is_symlink():
         return {"state": "missing"}
+    if operation in ("report-preview", "report-review"):
+        from networkx import node_link_graph
+        from graphify.analyze import god_nodes, suggest_questions
+        from graphify.cluster import cluster, label_communities_by_hub, score_all
+        from graphify.report import generate
+
+        snapshot = validate_graph(graph_path)
+        graph = node_link_graph(snapshot, edges="links")
+        if operation == "report-review":
+            membership = {}
+            for node, attrs in graph.nodes(data=True):
+                if attrs.get("community") is not None:
+                    membership.setdefault(attrs["community"], []).append(node)
+            return {"state": "ok", "connections": report_connections(graph, membership)}
+        variants = []
+        files = {attrs.get("source_file") for _, attrs in graph.nodes(data=True) if attrs.get("source_file")}
+        for name, resolution, hub_limit in (
+            ("Обзор", 0.7, None), ("Подробный", 1.0, None), ("С фильтром хабов", 1.0, 99),
+        ):
+            groups = cluster(graph, resolution=resolution, exclude_hubs_percentile=hub_limit)
+            labels = label_communities_by_hub(graph, groups)
+            text = generate(graph, groups, score_all(graph, groups), labels, god_nodes(graph),
+                            report_connections(graph, groups),
+                            {"total_files": len(files), "warning": "Preview from existing graph."}, {}, str(root),
+                            suggested_questions=suggest_questions(graph, groups, labels),
+                            built_at_commit=snapshot.get("built_at_commit"))
+            variants.append({"name": name, "resolution": resolution, "hub_limit": hub_limit,
+                             "groups": len(groups), "text": text[:100000],
+                             "truncated": len(text) > 100000})
+        return {"state": "ok", "variants": variants}
     if operation == "nodes":
         graph = validate_graph(graph_path)
         needle = data["query"].casefold()
@@ -852,7 +969,13 @@ def index_settings(root, out, data):
     data = data or {}
     old_paths = scope_paths(root, scope.get("include_roots", ["."]), require_existing=False)
     old_patterns = scope.get("exclude", [])
+    old_deep = scope.get("deep_roots", [])
     paths = scope_paths(root, data["include_roots"]) if "include_roots" in data else old_paths
+    entries = data.get("deep_roots", old_deep)
+    deep_roots = scope_paths(root, entries, require_existing="deep_roots" in data) if entries else []
+    if not all(any((root / entry).is_relative_to(root / parent) for parent in paths) for entry in deep_roots):
+        return {"state": "failed", "error": "deep-outside-scope"}
+    deep_changed = deep_roots != old_deep
     patterns = data.get("exclude", old_patterns)
     if not isinstance(patterns, list) or not all(isinstance(pattern, str) and "\n" not in pattern and "\r" not in pattern
                                                   for pattern in patterns):
@@ -879,13 +1002,16 @@ def index_settings(root, out, data):
             if not locked:
                 return {"state": "busy"}
             ensure_index_ignored(out)
-            if data.get("save") and (changed or not scope_file.is_file()):
-                scope.update(include_roots=paths, exclude=patterns)
+            if data.get("save") and (changed or deep_changed or not scope_file.is_file()):
+                scope.update(include_roots=paths, exclude=patterns, deep_roots=deep_roots)
                 with tempfile.TemporaryDirectory(dir=out) as temp:
                     candidate = Path(temp) / "scope.json"
                     candidate.write_text(json.dumps(scope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                     if (out / "graph.json").is_file():
-                        (out / ".scope_changed").touch()
+                        if changed:
+                            (out / ".scope_changed").touch()
+                        if deep_changed:
+                            (out / "needs_update").touch()
                     os.replace(candidate, scope_file)
             else:
                 if scope_file.is_file():
@@ -902,7 +1028,7 @@ def index_settings(root, out, data):
             written = write_rules(root, block)
         except (OSError, ValueError):
             return {"state": "failed", "error": "agents-write", "scope_saved": bool(data.get("save") and changed)}
-    return {"state": "ok", "include_roots": paths, "exclude": patterns, "rules": block,
+    return {"state": "ok", "include_roots": paths, "exclude": patterns, "deep_roots": deep_roots, "rules": block,
             "rules_written": written, "skill": skill, "scope_changed": bool(data.get("save") and changed)}
 
 
@@ -946,7 +1072,8 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
         if operation == "backups":
             return {"state": "ok", "backups": []}
         if operation in ("scope", "nodes", "navigate", "export", "mcp", "remove", "restore",
-                         "document-queue", "update-code", "update-docs", "recluster"):
+                         "document-queue", "update-code", "update-docs", "recluster", "label-report",
+                         "report-preview", "report-review"):
             return {"state": "missing"}
     if operation in ("test-provider", "provider-models"):
         from provider import provider_operation
@@ -973,7 +1100,7 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
             if (out / "graph.json").exists():
                 return {"state": "current"}
             operation = "rebuild"
-        if operation in ("nodes", "navigate", "export", "mcp"):
+        if operation in ("nodes", "navigate", "export", "mcp", "report-preview", "report-review"):
             return graph_tools(root, out, operation, data)
         if operation == "backups":
             return {"state": "ok", "backups": backup_history(out)}
@@ -1023,15 +1150,17 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
                 return {"state": "git-required"}
             head = git(repo, "rev-parse", "HEAD").decode().strip()
             tracked = {repo / os.fsdecode(f) for f in git(repo, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
-            documents, manifest = pending_documents(scan(root, out, paths, scope), tracked, root, out)
-            queue = queue_without_checkpoints(root, out, documents, manifest)
+            deep_roots = scope.get("deep_roots", [])
+            documents, manifest = pending_documents(scan(root, out, paths, scope), tracked, root, out, deep_roots)
+            queue = queue_without_checkpoints(root, out, documents, manifest, deep_roots)
             write_document_state(out, "documents-queue.json", queue)
             return {"state": "ok", "documents": queue["count"]}
         if operation == "update-docs":
             attempt = {"started": datetime.now(timezone.utc).isoformat(), "state": "scanning"}
             try:
                 write_document_state(out, "documents-attempt.json", attempt)
-                result = update_index(root, out, operation, scope, paths, keep, attempt, progress)
+                result = update_index(root, out, operation, scope, paths, keep, attempt, progress,
+                                      deep_only=bool((data or {}).get("deep_only")))
                 attempt["state"] = result["state"]
                 return {**result, **{key: attempt[key] for key in ("reason", "indexed", "removed", "failed_chunks", "http_status", "missing_provider_fields", "processed", "reused")
                                      if key in attempt}}
@@ -1044,7 +1173,8 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
             finally:
                 attempt["finished"] = datetime.now(timezone.utc).isoformat()
                 write_document_state(out, "documents-attempt.json", attempt)
-        return update_index(root, out, operation, scope, paths, keep)
+        return update_index(root, out, "recluster" if operation == "label-report" else operation,
+                            scope, paths, keep, label_report=operation == "label-report")
 
 
 def cancel(*_):
@@ -1114,7 +1244,7 @@ def main():
             os.environ["GRAPHIFY_OUT"] = str(out)
             if args.operation == "update-docs":
                 os.environ["GRAPHIFY_NO_INCREMENTAL_CACHE"] = "1"
-            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "index-settings", "setup-project", "skill-update", "nodes", "navigate", "export", "restore") and not sys.stdin.isatty() else None
+            data = json.loads(sys.stdin.read() or "null") if args.operation in ("save-scope", "index-settings", "setup-project", "skill-update", "nodes", "navigate", "export", "restore", "update-docs") and not sys.stdin.isatty() else None
             if args.operation not in ("check", "test-provider", "provider-models", "index-settings", "skill-release", "skill-update") and version("graphifyy") != "0.9.96":
                 raise ValueError("unsupported Graphify version")
             with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):

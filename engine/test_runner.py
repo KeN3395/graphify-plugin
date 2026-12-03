@@ -234,6 +234,48 @@ class GraphifyLifecycleTest(unittest.TestCase):
                 self.assertEqual(call.call_args.args[0], files[2:])
             self.assertEqual((result["state"], result["indexed"], result["documents"]), ("updated", 1, 0))
 
+    def test_scoped_deep_refresh_and_report_preview(self):
+        import os
+
+        deep = self.root / "src" / "deep"
+        deep.mkdir()
+        doc = deep / "guide.md"
+        doc.write_text("# Guide\n\nSemantic documentation.\n")
+        (self.root / "src/standard.md").write_text("# Standard\n\nOther documentation.\n")
+        self.git("add", "src")
+        self.git("commit", "-qm", "add documentation")
+        self.run_operation("initialize")
+        self.assertEqual(self.run_operation("index-settings", {
+            "save": True, "include_roots": ["src"], "deep_roots": ["src/deep"],
+        })["state"], "ok")
+        self.run_operation("rebuild")
+        sent = []
+
+        def extract(files, **kwargs):
+            sent.append((files[0], kwargs["deep_mode"]))
+            return {"nodes": [{"id": "guide", "label": "Guide", "source_file": str(doc),
+                               "_origin": "semantic"}], "edges": []}
+
+        provider = {"OPENAI_BASE_URL": "https://example.invalid/v1", "OPENAI_MODEL": "test",
+                    "OPENAI_API_KEY": "fixture"}
+        with patch.dict(os.environ, provider), patch.object(runner, "openai_available", return_value=True), \
+                patch("graphify.llm.extract_corpus_parallel", side_effect=extract):
+            result = self.run_operation("update-docs", {"deep_only": True})
+        self.assertEqual(sent, [(doc, True)])
+        self.assertEqual((result["indexed"], result["documents"]), (1, 1))
+        self.assertEqual(self.run_operation("document-queue")["documents"], 1)
+        graph = (self.out / "graph.json").read_bytes()
+        preview = self.run_operation("report-preview")
+        self.assertEqual([(v["resolution"], v["hub_limit"]) for v in preview["variants"]],
+                         [(0.7, None), (1.0, None), (1.0, 99)])
+        self.assertEqual((self.out / "graph.json").read_bytes(), graph)
+        self.assertIn("Покрытие индекса", (self.out / "GRAPH_REPORT.md").read_text())
+        self.assertEqual(self.run_operation("report-review")["state"], "ok")
+        with patch.dict(os.environ, provider), patch("graphify.llm.label_communities",
+                side_effect=lambda graph, communities, **_: {cid: "Named fixture" for cid in communities}):
+            self.assertIn(self.run_operation("label-report")["state"], ("updated", "partial"))
+        self.assertIn("Named fixture", (self.out / "GRAPH_REPORT.md").read_text())
+
     def test_index_and_refresh_from_repository_inside_workspace(self):
         nested = self.root
         workspace = nested

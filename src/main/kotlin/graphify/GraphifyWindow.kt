@@ -72,6 +72,7 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
         val queue = readOnlyText().apply { font = headline.font.deriveFont(Font.PLAIN) }
         lateinit var queueRefresh: javax.swing.JButton
         lateinit var queueUpdate: javax.swing.JButton
+        lateinit var queueStop: javax.swing.JButton
         val queuePanel = JPanel(BorderLayout()).apply {
             add(panel {
                 row {
@@ -81,12 +82,34 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                     queueUpdate = button("Обновить документацию") {
                         graphify.run("update-docs")
                     }.component
+                    queueStop = button("Остановить обработку") {
+                        queueStop.isEnabled = false
+                        graphify.cancelOperation()
+                    }.component.apply { isEnabled = false }
                 }
             }, BorderLayout.NORTH)
             add(JBScrollPane(queue), BorderLayout.CENTER)
         }
+        val reportPanel = JPanel(BorderLayout()).apply {
+            add(panel {
+                row {
+                    button("Сравнить кластеризацию") {
+                        graphify.run("report-preview", resultAction = { showReportPreview(project, it) })
+                    }
+                    button("Проверить связи") {
+                        graphify.run("report-review", resultAction = { showReportConnections(project, graphify, it) })
+                    }
+                    button("Назвать группы через API") {
+                        if (Messages.showYesNoDialog(project,
+                                "Graphify отправит настроенному провайдеру названия ключевых узлов для именования групп.",
+                                "Названия групп", null) == Messages.YES) graphify.run("label-report")
+                    }
+                }
+            }, BorderLayout.NORTH)
+            add(JBScrollPane(report), BorderLayout.CENTER)
+        }
         val tabs = JBTabbedPane().apply {
-            addTab("Отчёт", JBScrollPane(report))
+            addTab("Отчёт", reportPanel)
             addTab("Очередь", queuePanel)
             addTab("Журнал", JBScrollPane(log))
         }
@@ -180,6 +203,9 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
             item("Настроить Graphify") { showGraphifySetup(project, graphify) }
             addSeparator()
             item(IndexAction.UPDATE.label) { graphify.runIndexAction(IndexAction.UPDATE) }
+            item("Обновить области Deep") {
+                graphify.run("update-docs", JsonObject().apply { addProperty("deep_only", true) })
+            }
             item("Обновить документацию") { graphify.run("update-docs") }
             item("Область индексации") {
                 graphify.run("scope", resultAction = { showScope(project, graphify, it) })
@@ -305,7 +331,8 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 queueRefresh.isEnabled = !busy
                 queueUpdate.isEnabled = !busy && snapshot.action in setOf(IndexAction.DOCS, IndexAction.UPDATE) &&
                     !snapshot.canUpdateCode
-                val processingDocuments = busy && message.startsWith("Документы:")
+                val processingDocuments = busy && graphify.documentsRunning
+                queueStop.isEnabled = processingDocuments
                 if (processingDocuments && !trackingDocuments) tabs.selectedComponent = queuePanel
                 trackingDocuments = processingDocuments
                 replaceText(queue, snapshot.documentQueue.ifEmpty { "Сведения об очереди пока недоступны." })
@@ -314,6 +341,74 @@ internal class GraphifyWindow : ToolWindowFactory, DumbAware {
                 toolbar.updateActionsImmediately()
             }
         }
+    }
+
+    private fun showReportPreview(project: Project, result: JsonObject) {
+        val previews = JBTabbedPane().apply {
+            for (entry in result.getAsJsonArray("variants")) {
+                val variant = entry.asJsonObject
+                val heading = "${variant["name"].asString} · ${variant["groups"].asInt} групп"
+                addTab(heading, JBScrollPane(readOnlyText().apply {
+                    val hubs = variant["hub_limit"]?.takeUnless { it.isJsonNull }
+                        ?.let { "\nХабы выше ${it.asInt}-го процентиля исключены из разбиения." }.orEmpty()
+                    val truncated = if (variant["truncated"]?.asBoolean == true) "\nПредпросмотр сокращён." else ""
+                    text = "Разрешение: ${variant["resolution"].asDouble}$hubs$truncated\n\n${variant["text"].asString}"
+                    caretPosition = 0
+                }))
+            }
+            preferredSize = JBUI.size(740, 510)
+        }
+        object : DialogWrapper(project) {
+            init { title = "Сравнение кластеризации"; init() }
+            override fun createActions() = arrayOf(okAction)
+            override fun createCenterPanel() = previews
+        }.show()
+    }
+
+    private fun showReportConnections(project: Project, graphify: GraphifyProject, result: JsonObject) {
+        val connections = result.getAsJsonArray("connections").map { it.asJsonObject }
+        if (connections.isEmpty()) {
+            Messages.showInfoMessage(project, "Graphify не нашёл связей для проверки.", "Graphify")
+            return
+        }
+        val select = ComboBox(connections.map {
+            "${it["source"].asString} → ${it["target"].asString} · ${it["confidence"].asString}"
+        }.toTypedArray())
+        val details = readOnlyText().apply { rows = 5; columns = 59 }
+        fun chosen() = connections[select.selectedIndex]
+        fun file(index: Int) = chosen().getAsJsonArray("source_files").get(index).asString
+        fun update() {
+            val item = chosen()
+            val score = item["confidence_score"]?.let { " · ${it.asString}" }.orEmpty()
+            replaceText(details, "${item["relation"].asString} · ${item["confidence"].asString}$score\n" +
+                "${file(0)}\n${file(1)}\n${item["why"]?.asString.orEmpty()}")
+        }
+        fun navigate(kind: String) {
+            val connection = chosen()
+            graphify.run("navigate", JsonObject().apply {
+                addProperty("kind", kind)
+                addProperty("first", (connection["source_id"] ?: connection["source"]).asString)
+                addProperty("second", (connection["target_id"] ?: connection["target"]).asString)
+            }, resultAction = { showText(project, "Результат Graphify", it["text"].asString) })
+        }
+        select.addActionListener { update() }
+        update()
+        object : DialogWrapper(project) {
+            init { title = "Связи отчёта Graphify"; setOKButtonText("Закрыть"); init() }
+            override fun createActions() = arrayOf(okAction)
+            override fun createCenterPanel() = panel {
+                row { cell(select).align(AlignX.FILL).resizableColumn() }
+                row { scrollCell(details).align(AlignX.FILL).resizableColumn() }
+                row {
+                    button("Первый файл") { graphify.openSource(JsonObject().apply { addProperty("source_file", file(0)) }) }
+                    button("Второй файл") { graphify.openSource(JsonObject().apply { addProperty("source_file", file(1)) }) }
+                }
+                row {
+                    button("Объяснить узел") { close(CANCEL_EXIT_CODE); navigate("explain") }
+                    button("Показать путь") { close(CANCEL_EXIT_CODE); navigate("path") }
+                }
+            }
+        }.show()
     }
 
     private fun showBackups(project: Project, graphify: GraphifyProject, result: JsonObject) {
