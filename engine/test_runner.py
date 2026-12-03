@@ -246,6 +246,36 @@ class GraphifyLifecycleTest(unittest.TestCase):
                 self.assertEqual(call.call_args.args[0], files[2:])
             self.assertEqual((result["state"], result["indexed"], result["documents"]), ("updated", 1, 0))
 
+    def test_document_hollow_response_is_retried_and_omission_is_reported(self):
+        first = self.root / "src" / "first.md"
+        omitted = self.root / "src" / "omitted.md"
+        for file in (first, omitted):
+            file.write_text("# Guide\n\nSample documentation.\n")
+        self.git("add", "src")
+        self.git("commit", "-qm", "add diagnostics fixtures")
+        self.run_operation("initialize")
+        provider = {"OPENAI_BASE_URL": "https://example.invalid/v1", "OPENAI_MODEL": "fixture",
+                    "OPENAI_API_KEY": "fixture", "GRAPHIFY_CONCURRENCY": "1"}
+        calls = []
+
+        def direct(chunks, **_):
+            from graphify.llm import _mark_hollow, unit_path
+
+            file = unit_path(chunks[0])
+            calls.append(file)
+            if file == first and calls.count(first) == 1:
+                return _mark_hollow({"nodes": [], "edges": []}, "", "openai")
+            path = str(file) if file == first else "invented.md"
+            return {"nodes": [{"id": file.stem, "label": file.stem, "source_file": path}], "edges": []}
+
+        with patch.dict(runner.os.environ, provider), patch.object(runner, "openai_available", return_value=True), \
+                patch("graphify.llm.extract_files_direct", side_effect=direct):
+            result = self.run_operation("update-docs")
+        self.assertEqual((calls.count(first), calls.count(omitted)), (2, 1))
+        self.assertEqual((result["indexed"], result["documents"]), (1, 1))
+        attempt = json.loads((self.out / "documents-attempt.json").read_text())
+        self.assertEqual(attempt["failed_files"], [{"path": "src/omitted.md", "reasons": ["source-omitted"]}])
+
     def test_selected_document_retry_keeps_other_files_pending(self):
         files = [self.root / "src" / f"retry_{name}.md" for name in ("alpha", "beta", "gamma")]
         for file in files:

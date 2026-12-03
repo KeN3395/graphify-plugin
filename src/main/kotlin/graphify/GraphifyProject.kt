@@ -699,6 +699,10 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 when (val code = reason.asString) {
                     "timeout", "provider-timeout" -> "тайм-аут запроса"
                     "other", "provider-error" -> "ошибка провайдера"
+                    "response-empty" -> "модель вернула пустой ответ"
+                    "response-no-graph" -> "в ответе модели нет разбираемых узлов и связей"
+                    "response-truncated" -> "ответ модели обрезан лимитом токенов"
+                    "source-omitted" -> "модель вернула результат без узлов для этого файла"
                     "incomplete" -> "неполный результат"
                     "file-changed" -> "файл изменился во время обработки"
                     "local-io" -> "ошибка чтения файла или записи результата"
@@ -741,6 +745,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 }
                 attempt["processed"]?.asInt?.let { appendLine("Сохранено полных результатов по файлам: $it.") }
                 attempt["reused"]?.asInt?.takeIf { it > 0 }?.let { appendLine("Восстановлено из предыдущей попытки: $it.") }
+                attempt["retried"]?.asInt?.takeIf { it > 0 }?.let { appendLine("Повторно запрошено после неполного ответа модели: $it.") }
                 val outcome = when (attempt["state"]?.asString) {
                     "scanning", "processing" -> "Итог запуска ещё не записан."
                     "updated" -> "В индекс добавлено: ${attempt["indexed"]?.asInt ?: 0}. Удалено из индекса: ${attempt["removed"]?.asInt ?: 0}."
@@ -757,6 +762,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 for ((category, total) in attempt.getAsJsonObject("failures")?.entrySet().orEmpty()) {
                     val label = when (category) {
                         "timeout" -> "Тайм-аут"
+                        "response-empty" -> "Пустой ответ модели"
+                        "response-no-graph" -> "Ответ без разбираемых узлов и связей"
+                        "response-truncated" -> "Ответ обрезан лимитом токенов"
                         "other" -> "Другая ошибка провайдера"
                         else -> category
                     }

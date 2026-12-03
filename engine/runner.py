@@ -273,19 +273,28 @@ class DocumentFailureSummary:
         return self.worker.counts
 
     def write(self, text):
+        counts = getattr(self.worker, "counts", None)
+        if counts is None:
+            return len(text)
         match = re.match(r"\[graphify\] chunk \d+/\d+ failed: ([^\n]*)", text)
+        diagnostic = None
         if match:
             detail = match[1].lower()
             code = re.search(r"(?:error code:|http) ([45]\d{2})\b", detail)
             if code:
-                category = "HTTP " + code[1]
+                diagnostic = "HTTP " + code[1]
             elif "timed out" in detail or "timeout" in detail:
-                category = "timeout"
+                diagnostic = "timeout"
             else:
-                category = "other"
-            counts = getattr(self.worker, "counts", None)
-            if counts is not None:
-                counts[category] += 1
+                diagnostic = "other"
+        elif re.match(r"\[graphify\] \S+ returned a hollow response \(content=empty,", text):
+            diagnostic = "response-empty"
+        elif re.match(r"\[graphify\] \S+ returned a hollow response \(content=no nodes/edges,", text):
+            diagnostic = "response-no-graph"
+        elif text.startswith("[graphify] single-file chunk ") and " truncated at max_completion_tokens" in text:
+            diagnostic = "response-truncated"
+        if diagnostic is not None:
+            counts[diagnostic] += 1
         return len(text)
 
     def flush(self):
@@ -423,13 +432,23 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
     tokens = {"input_tokens": 0, "output_tokens": 0}
 
     def extract_one(document):
-        counts = failures.start_file()
-        result = extract_corpus_parallel(
-            [document], backend="openai", api_key=key, model=model, root=root, cache_root=out,
-            chunk_size=1, token_budget=None, max_retry_depth=0, max_concurrency=1,
-            deep_mode=in_deep_scope(root, document, deep_roots),
-        )
-        return result, counts
+        def extract(depth):
+            counts = failures.start_file()
+            result = extract_corpus_parallel(
+                [document], backend="openai", api_key=key, model=model, root=root, cache_root=out,
+                chunk_size=1, token_budget=None, max_retry_depth=depth, max_concurrency=1,
+                deep_mode=in_deep_scope(root, document, deep_roots),
+            )
+            return result, counts
+
+        result, counts = extract(0)
+        retryable = {"response-empty", "response-no-graph", "response-truncated"}
+        if result.get("failed_chunks") or complete_document(root, document, result) or not retryable.intersection(counts):
+            return result, counts, False
+        # A usable HTTP response with missing output is different from a transport
+        # failure. Retry it once, asking Graphify to split slices only on truncation.
+        recovered, recovered_counts = extract(int("response-truncated" in counts))
+        return recovered, recovered_counts, True
 
     if pending:
         workers = min(len(pending), max(1, int(os.environ.get("GRAPHIFY_CONCURRENCY", "1"))))
@@ -440,7 +459,7 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                 for future in as_completed(futures):
                     document = futures[future]
                     try:
-                        result, counts = future.result()
+                        result, counts, retried = future.result()
                     except Exception as error:
                         code = getattr(error, "status_code", None)
                         reason = ("provider-timeout" if isinstance(error, TimeoutError)
@@ -451,14 +470,24 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                             reason = f"HTTP {code}"
                         fail(document, [reason])
                         continue
+                    if retried:
+                        attempt["retried"] = attempt.get("retried", 0) + 1
                     totals.update(counts)
+                    attempt["failures"] = dict(totals)
                     attempt["failed_chunks"] = attempt.get("failed_chunks", 0) + result.get("failed_chunks", 0)
                     directory, name, identity = pending[document]
                     if not complete_document(root, document, result):
                         reasons = list(counts)
-                        if result.get("_partial_files") or not reasons and not result.get("failed_chunks"):
-                            reasons.append("incomplete")
-                        fail(document, reasons or ["provider-error"])
+                        if not reasons:
+                            if result.get("failed_chunks"):
+                                reasons.append("provider-error")
+                            elif result.get("_partial_files") or any(
+                                item.get("_partial") for group in SEMANTIC_GROUPS for item in result.get(group, [])
+                            ):
+                                reasons.append("incomplete")
+                            else:
+                                reasons.append("source-omitted")
+                        fail(document, reasons)
                         continue
                     try:
                         if document_checkpoint(root, out, document, profile, in_deep_scope(root, document, deep_roots))[2] != identity:
