@@ -207,10 +207,22 @@ def document_paths(root, paths):
     return [str(path.relative_to(root)) for path in paths if path.is_relative_to(root)]
 
 
+def document_size(path):
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def document_order(path):
+    size = document_size(path)
+    return (size is None, size or 0, path.as_posix())
+
+
 def document_queue(root, documents, manifest):
     return {
         "count": len(documents),
-        "files": [{"path": str(path.relative_to(root)),
+        "files": [{"path": str(path.relative_to(root)), "size_bytes": document_size(path),
                    "changed": bool(manifest.get(str(path), {}).get("semantic_hash"))}
                   for path in documents[:2000]],
     }
@@ -222,7 +234,7 @@ def pending_documents(scans, tracked, root, out):
     docs = ({Path(f) for item in scans for f in item["files"]["document"]} & tracked) - {root / "AGENTS.md"}
     manifest = load_manifest(str(out / "manifest.json"), root=root)
     dirty, _ = classify_manifest_files({"document": sorted(map(str, docs))}, manifest, kind="semantic")
-    return [Path(f) for f in dirty["document"]], manifest
+    return sorted(map(Path, dirty["document"]), key=document_order), manifest
 
 
 class DocumentFailureSummary:
@@ -297,6 +309,16 @@ def read_document_checkpoint(root, document, checkpoint):
     return None
 
 
+def queue_without_checkpoints(root, out, documents, manifest):
+    profile = document_profile()
+    directory = out / "cache" / "document-checkpoints"
+    if not directory.is_dir():
+        return document_queue(root, documents, manifest)
+    remaining = [file for file in documents
+                 if read_document_checkpoint(root, file, document_checkpoint(root, out, file, profile)) is None]
+    return document_queue(root, remaining, manifest)
+
+
 def extract_documents(root, out, documents, attempt, progress=lambda stage: None, checkpointed=lambda file: None):
     if not documents:
         return None
@@ -326,10 +348,14 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
     missing = []
     pending = {}
 
+    def report_progress():
+        suffix = f":{len(missing)}" if missing else ""
+        progress(f"documents-progress:{len(completed)}:{len(documents)}{suffix}")
+
     def merge(document, details):
         completed[document] = details
         checkpointed(document)
-        progress(f"documents-progress:{len(completed)}:{len(documents)}")
+        report_progress()
 
     for document in documents:
         checkpoint = document_checkpoint(root, out, document, profile)
@@ -364,11 +390,13 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                         attempt["reason"] = ("provider-timeout" if isinstance(error, TimeoutError)
                                              or type(error).__name__ == "APITimeoutError" else "provider-error")
                         missing.append(document)
+                        report_progress()
                         continue
                     attempt["failed_chunks"] = attempt.get("failed_chunks", 0) + result.get("failed_chunks", 0)
                     directory, name, identity = pending[document]
                     if not complete_document(root, document, result) or document_checkpoint(root, out, document, profile)[2] != identity:
                         missing.append(document)
+                        report_progress()
                         continue
                     directory.mkdir(parents=True, exist_ok=True)
                     write_document_state(directory, name, {"identity": identity, "result": result})
@@ -507,7 +535,7 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
     tracked = {repo / os.fsdecode(f) for f in git(repo, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
     eligible = {Path(f) for item in scans for f in item["files"]["code"]} & tracked
     documents, manifest_rows = pending_documents(scans, tracked, root, out)
-    queue = document_queue(root, documents, manifest_rows)
+    queue = queue_without_checkpoints(root, out, documents, manifest_rows)
     changed_paths = set()
     if operation == "update-code" and indexed != head:
         changed_paths = {root / os.fsdecode(f) for f in scoped_diff(root, repo, paths, indexed, head).split(b"\0") if f}
@@ -530,7 +558,7 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         def checkpointed(document):
             remaining.discard(document)
             attempt["processed"] = len(documents) - len(remaining)
-            write_document_state(out, "documents-queue.json", document_queue(root, sorted(remaining), manifest_rows))
+            write_document_state(out, "documents-queue.json", document_queue(root, [file for file in documents if file in remaining], manifest_rows))
 
         extraction = extract_documents(root, out, documents, attempt, progress, checkpointed)
         if extraction is not None:
@@ -542,10 +570,10 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
     if pending:
         (out / "needs_update").touch()
     if operation == "update-docs" and pending and sem is None:
-        return {"state": "partial", "documents": len(remaining)}
+        return {"state": "partial", "documents": queue["count"]}
     if not rebuild and operation != "recluster" and not sources and not deleted and not deleted_docs and sem is None and indexed == head:
         write_document_state(out, "documents-queue.json", queue)
-        return {"state": "partial" if pending else "current", "documents": len(documents)}
+        return {"state": "partial" if pending else "current", "documents": queue["count"]}
     from graphify.extract import extract
     ast = extract(sources, cache_root=out, root=root, parallel=False) if sources else {"nodes": [], "edges": []}
     if failed_sources := ast.get("failed_sources"):
@@ -651,8 +679,8 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
             return {"state": "dirty"}
         if pending:
             (staged / "needs_update").touch()
-        write_document_state(staged, "documents-queue.json",
-                             document_queue(root, sorted(remaining), manifest_rows))
+        staged_queue = queue_without_checkpoints(root, out, [file for file in documents if file in remaining], manifest_rows)
+        write_document_state(staged, "documents-queue.json", staged_queue)
         if (out / "graph.json").is_file():
             backup_index(out)
         publish(staged, out)
@@ -662,7 +690,7 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         if attempt is not None:
             attempt["indexed"] = len(refreshed)
             attempt["removed"] = len(deleted_docs)
-        return {"state": "partial" if pending else "updated", "documents": len(remaining),
+        return {"state": "partial" if pending else "updated", "documents": staged_queue["count"],
                 "nodes": len(G), "links": G.number_of_edges(), "layer_warnings": layer_warning}
 
 
@@ -954,11 +982,9 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
             head = git(repo, "rev-parse", "HEAD").decode().strip()
             tracked = {repo / os.fsdecode(f) for f in git(repo, "ls-tree", "-rz", "--name-only", head).split(b"\0") if f}
             documents, manifest = pending_documents(scan(root, out, paths, scope), tracked, root, out)
-            profile = document_profile()
-            remaining = [file for file in documents
-                         if read_document_checkpoint(root, file, document_checkpoint(root, out, file, profile)) is None]
-            write_document_state(out, "documents-queue.json", document_queue(root, remaining, manifest))
-            return {"state": "ok", "documents": len(remaining)}
+            queue = queue_without_checkpoints(root, out, documents, manifest)
+            write_document_state(out, "documents-queue.json", queue)
+            return {"state": "ok", "documents": queue["count"]}
         if operation == "update-docs":
             attempt = {"started": datetime.now(timezone.utc).isoformat(), "state": "scanning"}
             try:

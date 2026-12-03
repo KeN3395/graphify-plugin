@@ -46,13 +46,13 @@ internal object GraphifyRunner {
             if (onProgress != null) builder.command().addAll(listOf("--progress-file", progress.toString()))
             val environment = builder.environment()
             environment.keys.removeIf { it.startsWith("OPENAI_") || it.startsWith("GRAPHIFY_") || it == "PYTHONPATH" }
-            if (operation in setOf("update-docs", "test-provider", "provider-models", "document-queue") && settings.providerUrl.isNotBlank()) {
+            if (operation in setOf("update-docs", "test-provider", "provider-models", "document-queue", "update-code", "rebuild", "initialize", "setup-project", "recluster") && settings.providerUrl.isNotBlank()) {
                 environment["OPENAI_BASE_URL"] = settings.providerUrl
                 environment["OPENAI_MODEL"] = settings.providerModel
                 environment["GRAPHIFY_API_TIMEOUT"] = settings.providerTimeout
                 environment["GRAPHIFY_CONCURRENCY"] = settings.providerConcurrency
                 environment["GRAPHIFY_MAX_RETRIES"] = "0"
-                if (operation != "document-queue") {
+                if (operation in setOf("update-docs", "test-provider", "provider-models")) {
                     (draftToken ?: PasswordSafe.instance.getPassword(providerCredentials(project, settings.providerUrl)))?.let {
                         environment["OPENAI_API_KEY"] = it
                     }
@@ -63,13 +63,14 @@ internal object GraphifyRunner {
                 if (onProgress == null) {
                     check(process.waitFor(30, TimeUnit.MINUTES)) { "timeout" }
                 } else {
-                    val started = System.nanoTime()
+                    var deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(30)
                     var lastStage = ""
                     while (!process.waitFor(250, TimeUnit.MILLISECONDS)) {
-                        check(System.nanoTime() - started < TimeUnit.MINUTES.toNanos(30)) { "timeout" }
+                        check(System.nanoTime() < deadline) { "timeout" }
                         val stage = if (Files.exists(progress)) Files.readString(progress) else ""
                         if (stage.isNotEmpty() && stage != lastStage) {
                             lastStage = stage
+                            if (operation == "update-docs") deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(30)
                             onProgress(stage)
                         }
                     }

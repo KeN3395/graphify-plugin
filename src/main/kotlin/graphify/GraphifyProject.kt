@@ -337,11 +337,16 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             try {
                 credentialJob?.join()
                 val currentJob = kotlin.coroutines.coroutineContext[Job]
+                var lastQueueRefresh = 0L
                 val progressCallback: ((String) -> Unit)? = if (updatingDocuments) { stage ->
                     scope.launch(Dispatchers.EDT) {
                         if (operationJob == currentJob && operationRunning.value) {
                             operationText.value = documentProgress(stage)
-                            if (stage == "documents-provider") refreshNow()
+                            val now = System.nanoTime()
+                            if (lastQueueRefresh == 0L || now - lastQueueRefresh >= TimeUnit.SECONDS.toNanos(3)) {
+                                lastQueueRefresh = now
+                                refreshNow()
+                            }
                         }
                     }
                 } else null
@@ -398,8 +403,10 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             } catch (error: CancellationException) {
                 operationText.value = "Операция отменена."
                 throw error
-            } catch (_: Exception) {
-                operationText.value = "Исполнитель недоступен. Проверьте путь к Python в настройках."
+            } catch (error: Exception) {
+                operationText.value = if (updatingDocuments && error.message == "timeout")
+                    "Обработка остановлена после 30 минут без прогресса. Сохранённые результаты доступны при повторном запуске."
+                else "Исполнитель недоступен. Проверьте путь к Python в настройках."
                 if (showResult) Messages.showErrorDialog(project, operationText.value, "Graphify")
             } finally {
                 if (operationJob == kotlin.coroutines.coroutineContext[Job] || operationJob == null) {
@@ -581,8 +588,10 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         "documents-publish" -> "Документы: проверка результата и запись в граф…"
         else -> {
             val counts = stage.removePrefix("documents-progress:").split(':').mapNotNull(String::toIntOrNull)
-            if (counts.size == 2) "Документы: сохранено файлов ${counts[0]} из ${counts[1]}…"
-            else "Документы: обработка…"
+            if (counts.size >= 2) {
+                val failed = counts.getOrNull(2)?.let { " · с ошибкой: $it" }.orEmpty()
+                "Документы: сохранено файлов ${counts[0]} из ${counts[1]}$failed"
+            } else "Документы: обработка…"
         }
     }
 
@@ -688,7 +697,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             for (file in files) {
                 val row = file.asJsonObject
                 val reason = if (row["changed"].asBoolean) "изменён" else "ещё не индексировался"
-                appendLine("  ${row["path"].asString} · $reason")
+                val size = row["size_bytes"]?.takeUnless { it.isJsonNull }?.asLong?.let { " · ${com.intellij.openapi.util.text.StringUtil.formatFileSize(it)}" }.orEmpty()
+                appendLine("  ${row["path"].asString}$size · $reason")
             }
             if (count != null && count > files.size()) appendLine("В списке показаны первые ${files.size()} файлов.")
         }

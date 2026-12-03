@@ -126,7 +126,7 @@ class GraphifyLifecycleTest(unittest.TestCase):
         (self.out / "documents-queue.json").unlink()
         self.assertEqual(self.run_operation("document-queue")["documents"], 1)
         queue = json.loads((self.out / "documents-queue.json").read_text())
-        self.assertEqual(queue["files"], [{"path": "src/guide.md", "changed": False}])
+        self.assertEqual(queue["files"], [{"path": "src/guide.md", "size_bytes": doc.stat().st_size, "changed": False}])
 
         with patch.dict(os.environ, {"OPENAI_BASE_URL": "", "OPENAI_MODEL": "", "OPENAI_API_KEY": ""}):
             result = self.run_operation("update-docs")
@@ -153,7 +153,7 @@ class GraphifyLifecycleTest(unittest.TestCase):
                 patch("graphify.llm.extract_corpus_parallel", side_effect=incomplete):
             result = self.run_operation("update-docs", progress=stages.append)
         self.assertEqual(result["state"], "partial")
-        self.assertEqual(stages, ["documents-provider"])
+        self.assertEqual(stages, ["documents-provider", "documents-progress:0:1:1"])
         attempt_text = (self.out / "documents-attempt.json").read_text()
         self.assertNotIn("ignored-key", attempt_text)
         self.assertNotIn("/private", attempt_text)
@@ -178,9 +178,15 @@ class GraphifyLifecycleTest(unittest.TestCase):
         files = [self.root / "src" / f"{name}.md" for name in ("alpha", "beta", "gamma")]
         for file in files:
             file.write_text(f"# {file.stem}\n\nSample documentation.\n")
+        files[1].write_text("# Beta\n" + "Large fixture.\n" * 6)
+        files[2].write_text("# Gamma\n" + "Medium fixture.\n" * 3)
         self.git("add", "src")
         self.git("commit", "-qm", "add docs")
         self.assertEqual(self.run_operation("initialize")["state"], "partial")
+
+        initial_queue = json.loads((self.out / "documents-queue.json").read_text())
+        self.assertEqual([row["path"] for row in initial_queue["files"]],
+                         ["src/alpha.md", "src/gamma.md", "src/beta.md"])
 
         def complete(file):
             return {"nodes": [{"id": file.stem, "label": file.stem, "source_file": str(file),
@@ -197,6 +203,7 @@ class GraphifyLifecycleTest(unittest.TestCase):
                 with self.assertRaises(runner.Cancelled):
                     self.run_operation("update-docs", progress=cancel_after_first)
             self.assertEqual(json.loads((self.out / "documents-queue.json").read_text())["count"], 2)
+            self.assertEqual(self.run_operation("update-code")["documents"], 2)
             self.assertEqual(self.run_operation("document-queue")["documents"], 2)
 
             calls = []
@@ -208,7 +215,7 @@ class GraphifyLifecycleTest(unittest.TestCase):
 
             with patch("graphify.llm.extract_corpus_parallel", side_effect=partial):
                 result = self.run_operation("update-docs")
-            self.assertCountEqual(calls, files[1:])
+            self.assertEqual(calls, [files[2], files[1]])
             self.assertEqual((result["state"], result["indexed"], result["documents"]), ("partial", 2, 1))
             with patch("graphify.llm.extract_corpus_parallel", side_effect=lambda docs, **_: complete(docs[0])) as call:
                 result = self.run_operation("update-docs")
