@@ -205,7 +205,7 @@ internal class GraphifyIndexFields(
             .setRemoveActionName("Убрать выбранные")
             .disableUpDownActions()
             .createPanel().apply {
-                preferredSize = JBUI.size(390, 104)
+                minimumSize = preferredSize
             }
 
     private fun pathList(paths: List<String>): JBTable {
@@ -218,6 +218,8 @@ internal class GraphifyIndexFields(
             tableHeader.reorderingAllowed = false
             emptyText.text = "Нет записей"
             rowHeight = maxOf(rowHeight, JBUI.scale(22))
+            // The scroll pane adds its own header and the decorator adds the toolbar.
+            preferredScrollableViewportSize = java.awt.Dimension(JBUI.scale(390), rowHeight * 5)
             columnModel.getColumn(0).cellRenderer = object : DefaultTableCellRenderer() {
                 override fun setValue(value: Any?) {
                     val path = value as? String ?: return super.setValue(value)
