@@ -8,6 +8,29 @@ import runner
 
 
 class RunnerTest(unittest.TestCase):
+    def test_label_progress_keeps_successful_batch_when_another_batch_fails(self):
+        try:
+            import graphify.llm
+        except ImportError:
+            self.skipTest("Graphify runtime is not installed")
+        communities = {i: [str(i)] for i in range(41)}
+        stages = []
+
+        def labels(graph, batch, **_):
+            if 40 in batch:
+                raise TimeoutError("private upstream details")
+            return {0: "Входящие обращения", 1: "Community 1"}
+
+        with patch.dict(runner.os.environ, {"OPENAI_MODEL": "fixture", "GRAPHIFY_CONCURRENCY": "1"}), \
+                patch("graphify.llm.label_communities", side_effect=labels):
+            names, metrics = runner.label_report_communities(None, communities, [], stages.append)
+        self.assertEqual(names, {0: "Входящие обращения"})
+        self.assertEqual(metrics, {"groups_named": 1, "groups_total": 41, "label_batches_failed": 1})
+        updates = [json.loads(stage.split(":", 1)[1]) for stage in stages]
+        self.assertEqual([update["done"] for update in updates], [0, 1, 2])
+        self.assertEqual(updates[-1]["examples"], ["Входящие обращения"])
+        self.assertNotIn("private upstream details", str(stages))
+
     def test_validates_edges(self):
         with tempfile.TemporaryDirectory() as directory:
             graph = Path(directory) / "graph.json"

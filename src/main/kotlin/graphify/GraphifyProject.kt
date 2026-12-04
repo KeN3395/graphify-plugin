@@ -361,10 +361,12 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             if (automatic != null) automaticAttempt.value = automatic.copy(result = message, waitingToRetry = waitingToRetry)
         }
         val updatingDocuments = operation == "update-docs"
+        val labelingGroups = operation == "label-report"
         documentsRunning = updatingDocuments
         operationRunning.value = true
         operationText.value = when (operation) {
             "update-docs", "document-queue" -> "Документы: поиск файлов в области индексации…"
+            "label-report" -> "Названия групп: подготовка графа…"
             else -> "Graphify выполняет операцию…"
         }
         operationJob = scope.launch(Dispatchers.EDT) {
@@ -372,10 +374,10 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 credentialJob?.join()
                 val currentJob = kotlin.coroutines.coroutineContext[Job]
                 var lastQueueRefresh = 0L
-                val progressCallback: ((String) -> Unit)? = if (updatingDocuments) { stage ->
+                val progressCallback: ((String) -> Unit)? = if (updatingDocuments || labelingGroups) { stage ->
                     scope.launch(Dispatchers.EDT) {
                         if (operationJob == currentJob && operationRunning.value) {
-                            operationText.value = documentProgress(stage)
+                            operationText.value = if (labelingGroups) labelProgress(stage) else documentProgress(stage)
                             val now = System.nanoTime()
                             if (lastQueueRefresh == 0L || now - lastQueueRefresh >= TimeUnit.SECONDS.toNanos(3)) {
                                 lastQueueRefresh = now
@@ -390,7 +392,13 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     autoAttempt = null
                     autoRetryAfter = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
                 }
-                val message = when (state) {
+                val message = if (labelingGroups && state in setOf("updated", "partial")) {
+                    val named = result["groups_named"]?.asInt ?: 0
+                    val total = result["groups_total"]?.asInt ?: 0
+                    val failed = result["label_batches_failed"]?.asInt ?: 0
+                    "Отчёт обновлён. Новых названий: $named из $total." +
+                        if (failed > 0) " Пакетов с ошибкой: $failed." else ""
+                } else when (state) {
                     "updated" -> if (updatingDocuments) "Документов добавлено в индекс: ${result["indexed"]?.asInt ?: 0}."
                         else "Индекс обновлён."
                     "partial" -> listOfNotNull(
@@ -646,6 +654,23 @@ internal class GraphifyProject(private val project: Project, private val scope: 
             GraphifySnapshot("Проверка индекса завершилась ошибкой.", report, log, indexSeen = graphExists,
                 loggedAutomaticAttempt = loggedAttempt)
         }
+    }
+
+    private fun labelProgress(stage: String): String = when (stage) {
+        "label-prepare" -> "Названия групп: подготовка графа…"
+        "label-publish" -> "Названия получены. Записываю отчёт и граф…"
+        else -> runCatching {
+            val progress = JsonParser.parseString(stage.removePrefix("label-progress:")).asJsonObject
+            val done = progress["done"].asInt
+            val total = progress["total"].asInt
+            val named = progress["groups_named"].asInt
+            val groups = progress["groups_total"].asInt
+            val failed = progress["label_batches_failed"].asInt
+            val examples = progress.getAsJsonArray("examples").joinToString(" · ") { it.asString }
+            val failures = if (failed > 0) " · с ошибкой: $failed" else ""
+            val summary = "Названия получены для $named из $groups групп. Пакетов завершено: $done из $total$failures."
+            if (examples.isBlank()) summary else "$summary\nПоследние названия: $examples"
+        }.getOrDefault("Названия групп: ожидаю ответ API…")
     }
 
     private fun documentProgress(stage: String): String = when (stage) {

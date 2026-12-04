@@ -767,7 +767,50 @@ def enrich_graph_html(path, graph, communities, aggregate):
     path.write_text(html, encoding="utf-8")
 
 
+def label_report_communities(graph, communities, gods, progress):
+    from graphify.llm import label_communities
+
+    batch_size = 40
+    ordered = sorted(communities.items(), key=lambda entry: -len(entry[1]))
+    batches = [dict(ordered[i:i + batch_size]) for i in range(0, len(ordered), batch_size)]
+    names = {}
+    metrics = {"groups_named": 0, "groups_total": len(communities), "label_batches_failed": 0}
+    if not batches:
+        return names, metrics
+
+    def label_batch(batch):
+        return label_communities(graph, batch, backend="openai", model=os.environ["OPENAI_MODEL"],
+                                 gods=gods, batch_size=batch_size, max_concurrency=1)
+
+    examples = []
+
+    def publish_progress(done):
+        progress("label-progress:" + json.dumps({
+            "done": done, "total": len(batches), "examples": examples, **metrics,
+        }))
+
+    publish_progress(0)
+    workers = max(1, min(len(batches), int(os.environ.get("GRAPHIFY_CONCURRENCY", "1"))))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(label_batch, batch): batch for batch in batches}
+        for done, future in enumerate(as_completed(futures), 1):
+            try:
+                generated = {cid: name for cid, name in future.result().items()
+                             if cid in futures[future] and not re.fullmatch(r"Community \d+", name)}
+            except Exception:
+                metrics["label_batches_failed"] += 1
+            else:
+                if generated:
+                    names.update(generated)
+                    examples = [" ".join(name.split())[:100] for name in list(generated.values())[:3]]
+            metrics["groups_named"] = len(names)
+            publish_progress(done)
+    return names, metrics
+
+
 def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progress=lambda stage: None, deep_only=False, label_report=False, selected_documents=None):
+    if label_report:
+        progress("label-prepare")
     from graphify.analyze import god_nodes, suggest_questions
     from graphify.build import _is_ast_tier, build_merge
     from graphify.cluster import cluster, label_communities_by_hub, remap_communities_to_previous, score_all
@@ -907,22 +950,15 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
         labels = {cid: labels.get(cid, name) for cid, name in label_communities_by_hub(G, communities).items()}
         gods = god_nodes(G)
         surprises = report_connections(G, communities)
+        label_metrics = {}
         if label_report:
-            from graphify.llm import label_communities
-
             if not all(os.environ.get(name) for name in ("OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_API_KEY")):
                 return {"state": "failed", "error": "report-provider"}
-            try:
-                named = label_communities(
-                    G, communities, backend="openai", model=os.environ["OPENAI_MODEL"],
-                    gods=gods, batch_size=40, max_concurrency=int(os.environ.get("GRAPHIFY_CONCURRENCY", "1")),
-                )
-            except Exception:
-                return {"state": "failed", "error": "report-labeling"}
-            generated = {cid: name for cid, name in named.items() if not re.fullmatch(r"Community \d+", name)}
+            generated, label_metrics = label_report_communities(G, communities, gods, progress)
             if not generated:
-                return {"state": "failed", "error": "report-labeling"}
+                return {"state": "failed", "error": "report-labeling", **label_metrics}
             labels.update(generated)
+            progress("label-publish")
         report = generate(
             G, communities, score_all(G, communities), labels, gods, surprises,
             {"files": {"code": sorted(map(str, eligible))}, "total_files": len(eligible),
@@ -1006,7 +1042,7 @@ def update_index(root, out, operation, scope, paths, keep=5, attempt=None, progr
             attempt["indexed"] = len(refreshed)
             attempt["removed"] = len(deleted_docs)
         return {"state": "partial" if pending else "updated", "documents": staged_queue["count"],
-                "nodes": len(G), "links": G.number_of_edges(), "layer_warnings": layer_warning}
+                "nodes": len(G), "links": G.number_of_edges(), "layer_warnings": layer_warning, **label_metrics}
 
 
 def run_graph_command(root, args):
@@ -1433,7 +1469,7 @@ def execute(root, out, operation, data, keep=5, progress=lambda stage: None):
                 if attempt["state"] != "selection-empty":
                     finish_selected_attempt(out, attempt, previous, selected)
         return update_index(root, out, "recluster" if operation == "label-report" else operation,
-                            scope, paths, keep, label_report=operation == "label-report")
+                            scope, paths, keep, progress=progress, label_report=operation == "label-report")
 
 
 def cancel(*_):
@@ -1443,7 +1479,7 @@ def cancel(*_):
 def log_operation(out, operation, result, data=None):
     if not out.is_dir() or operation not in {
         "save-scope", "update-code", "update-docs", "test-provider",
-        "initialize", "rebuild", "remove", "restore", "recluster", "setup-project",
+        "initialize", "rebuild", "remove", "restore", "recluster", "label-report", "setup-project",
     }:
         return
     try:
@@ -1453,7 +1489,8 @@ def log_operation(out, operation, result, data=None):
         fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             fields = {"time": datetime.now(timezone.utc).isoformat(), "operation": operation}
-            fields.update({key: result[key] for key in ("state", "error", "documents", "layer_warnings", "reason", "indexed", "removed", "failed_chunks", "http_status", "failed_count", "failed_files")
+            fields.update({key: result[key] for key in ("state", "error", "documents", "layer_warnings", "reason", "indexed", "removed", "failed_chunks", "http_status", "failed_count", "failed_files",
+                                                        "groups_named", "groups_total", "label_batches_failed")
                            if key in result})
             if operation == "update-code" and isinstance(data, dict):
                 attempt_id = data.get("automatic_id")
@@ -1481,7 +1518,9 @@ def main():
 
     def report_progress(stage):
         if args.progress_file is not None:
-            args.progress_file.write_text(stage, encoding="ascii")
+            staged = args.progress_file.with_suffix(".tmp")
+            staged.write_text(stage, encoding="ascii")
+            os.replace(staged, args.progress_file)
 
     try:
         if args.operation == "capabilities":
