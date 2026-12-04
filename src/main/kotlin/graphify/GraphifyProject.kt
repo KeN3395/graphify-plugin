@@ -702,6 +702,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "response-empty" -> "модель вернула пустой ответ"
                     "response-no-graph" -> "в ответе модели нет разбираемых узлов и связей"
                     "response-truncated" -> "ответ модели обрезан лимитом токенов"
+                    "source-mismatch" -> "модель указала другой или неверный путь к исходнику"
                     "source-omitted" -> "модель вернула результат без узлов для этого файла"
                     "incomplete" -> "неполный результат"
                     "file-changed" -> "файл изменился во время обработки"
@@ -762,6 +763,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 for ((category, total) in attempt.getAsJsonObject("failures")?.entrySet().orEmpty()) {
                     val label = when (category) {
                         "timeout" -> "Тайм-аут"
+                        "source-mismatch" -> "Неверная привязка ответа к исходнику"
                         "response-empty" -> "Пустой ответ модели"
                         "response-no-graph" -> "Ответ без разбираемых узлов и связей"
                         "response-truncated" -> "Ответ обрезан лимитом токенов"

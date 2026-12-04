@@ -321,6 +321,27 @@ def document_checkpoint(root, out, document, profile, deep=False):
     return out / "cache" / directory, name, [1, profile, relative, digest]
 
 
+def restore_document_basename(root, document, chunk):
+    """Restore the abbreviated provenance of a single dispatched document."""
+    relative = document.relative_to(root).as_posix()
+    basename = document.name
+    if relative == basename or os.path.lexists(root / basename):
+        return
+    items = [item for group in SEMANTIC_GROUPS for item in chunk.get(group, [])]
+    aliases = {basename, f"./{basename}"}
+    for item in items:
+        source = item.get("source_file")
+        if isinstance(source, str) and source not in aliases and Path(source).name == basename:
+            if root / source != document:
+                return
+    for item in items:
+        if isinstance(item.get("source_file"), str) and item["source_file"] in aliases:
+            item["source_file"] = relative
+            # Upstream checked code evidence before the shortened path resolved.
+            if item.get("file_type") == "code":
+                item.setdefault("verification", "unverified")
+
+
 def complete_document(root, document, result):
     if result.get("failed_chunks") or result.get("uncovered_files") or result.get("_partial_files"):
         return False
@@ -434,11 +455,23 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
     def extract_one(document):
         def extract(depth):
             counts = failures.start_file()
+            wrong_source = False
+
+            def restore_sources(_index, _total, chunk):
+                nonlocal wrong_source
+                restore_document_basename(root, document, chunk)
+                wrong_source |= any(
+                    isinstance(source := item.get("source_file"), str) and source and root / source != document
+                    for item in chunk.get("nodes", [])
+                )
+
             result = extract_corpus_parallel(
                 [document], backend="openai", api_key=key, model=model, root=root, cache_root=out,
                 chunk_size=1, token_budget=None, max_retry_depth=depth, max_concurrency=1,
-                deep_mode=in_deep_scope(root, document, deep_roots),
+                deep_mode=in_deep_scope(root, document, deep_roots), on_chunk_done=restore_sources,
             )
+            if wrong_source and result.get("uncovered_files"):
+                counts["source-mismatch"] += 1
             return result, counts
 
         result, counts = extract(0)

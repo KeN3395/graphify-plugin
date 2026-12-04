@@ -246,7 +246,32 @@ class GraphifyLifecycleTest(unittest.TestCase):
                 self.assertEqual(call.call_args.args[0], files[2:])
             self.assertEqual((result["state"], result["indexed"], result["documents"]), ("updated", 1, 0))
 
-    def test_document_hollow_response_is_retried_and_omission_is_reported(self):
+    def test_single_document_recovers_basename_without_rebinding_other_sources(self):
+        guide = self.root / "src" / "guide"
+        guide.mkdir()
+        file = guide / "index.md"
+        file.write_text("# Dashboard\n\nWidgets and filters.\n")
+        other = self.root / "outside.md"
+        other.write_text("# Unrelated\n")
+        self.git("add", "src", "outside.md")
+        self.git("commit", "-qm", "add attribution fixtures")
+        self.run_operation("initialize")
+        provider = {"OPENAI_BASE_URL": "https://example.invalid/v1", "OPENAI_MODEL": "fixture",
+                    "OPENAI_API_KEY": "fixture"}
+        response = {"nodes": [
+            {"id": "dashboard", "label": "Dashboard", "source_file": "index.md"},
+            {"id": "foreign", "label": "Foreign", "source_file": "outside.md"},
+        ], "edges": []}
+        with patch.dict(runner.os.environ, provider), patch.object(runner, "openai_available", return_value=True), \
+                patch("graphify.llm.extract_files_direct", return_value=response):
+            result = self.run_operation("update-docs", {"selected_documents": ["src/guide/index.md"]})
+        self.assertEqual(result["indexed"], 1)
+        graph = runner.validate_graph(self.out / "graph.json")
+        sources = {node["id"]: node.get("source_file") for node in graph["nodes"]}
+        self.assertEqual(sources["dashboard"], "src/guide/index.md")
+        self.assertNotIn("foreign", sources)
+
+    def test_document_hollow_response_is_retried_and_wrong_source_is_reported(self):
         first = self.root / "src" / "first.md"
         omitted = self.root / "src" / "omitted.md"
         for file in (first, omitted):
@@ -274,7 +299,7 @@ class GraphifyLifecycleTest(unittest.TestCase):
         self.assertEqual((calls.count(first), calls.count(omitted)), (2, 1))
         self.assertEqual((result["indexed"], result["documents"]), (1, 1))
         attempt = json.loads((self.out / "documents-attempt.json").read_text())
-        self.assertEqual(attempt["failed_files"], [{"path": "src/omitted.md", "reasons": ["source-omitted"]}])
+        self.assertEqual(attempt["failed_files"], [{"path": "src/omitted.md", "reasons": ["source-mismatch"]}])
 
     def test_selected_document_retry_keeps_other_files_pending(self):
         files = [self.root / "src" / f"retry_{name}.md" for name in ("alpha", "beta", "gamma")]
