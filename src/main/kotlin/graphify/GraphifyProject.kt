@@ -693,11 +693,19 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         val attempt = read("documents-attempt.json")
         val files = queue?.getAsJsonArray("files")
         val count = queue?.get("count")?.asInt
+        val timeout = attempt?.get("request_timeout_seconds")?.asDouble
+        val timings = attempt?.getAsJsonObject("file_timings")
+        fun elapsed(timing: JsonObject): String {
+            val millis = timing["elapsed_ms"].asLong
+            return if (millis < 1000) "<1 с" else "${millis / 1000} с"
+        }
         val failedFiles = attempt?.getAsJsonArray("failed_files")?.associate { entry ->
             val failure = entry.asJsonObject
             val reasons = failure.getAsJsonArray("reasons").joinToString(", ") { reason ->
                 when (val code = reason.asString) {
-                    "timeout", "provider-timeout" -> "тайм-аут запроса"
+                    "timeout", "provider-timeout" -> failure["request_timeout_seconds"]?.asInt?.let {
+                        "тайм-аут запроса (лимит $it с)"
+                    } ?: "тайм-аут запроса"
                     "other", "provider-error" -> "ошибка провайдера"
                     "response-empty" -> "модель вернула пустой ответ"
                     "response-no-graph" -> "в ответе модели нет разбираемых узлов и связей"
@@ -718,7 +726,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 val chunks = it["incomplete_chunks"]?.asInt
                 if (chunks == null) counts else "$counts, неполных частей: $chunks"
             }
-            failure["path"].asString to listOfNotNull(reasons, stats).joinToString(" · ")
+            val path = failure["path"].asString
+            val duration = timings?.getAsJsonObject(path)?.let { "обработка файла: ${elapsed(it)}" }
+            path to listOfNotNull(reasons, stats, duration).joinToString(" · ")
         }.orEmpty()
         val rows = files?.map { file ->
             val row = file.asJsonObject
@@ -748,6 +758,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 appendLine("Последний запуск: $localTime")
                 attempt["destination"]?.asString?.let { appendLine("Провайдер: $it") }
                 attempt["model"]?.asString?.let { appendLine("Модель: $it") }
+                timeout?.let { appendLine("Тайм-аут одного запроса: ${it.toInt()} с.") }
+                attempt["workers"]?.asInt?.let { appendLine("Параллельных обработчиков: $it.") }
                 val processing = attempt.has("destination")
                 attempt["queued"]?.asInt?.let {
                     appendLine(if (processing) "Передано семантическому исполнителю: $it. Повторно используемые результаты берутся из кеша."
@@ -771,7 +783,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 attempt["failed_chunks"]?.asInt?.takeIf { it > 0 }?.let { appendLine("Пакетов с ошибкой: $it.") }
                 for ((category, total) in attempt.getAsJsonObject("failures")?.entrySet().orEmpty()) {
                     val label = when (category) {
-                        "timeout" -> "Тайм-аут"
+                        "timeout", "provider-timeout" -> "Тайм-аут"
                         "source-mismatch" -> "Неверная привязка ответа к исходнику"
                         "nodes-without-source" -> "Узлы без привязки к исходнику"
                         "edges-without-nodes" -> "Связи без узлов"
@@ -783,6 +795,17 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                         else -> category
                     }
                     appendLine("  $label: ${total.asInt}")
+                }
+                val timedFiles = timings?.entrySet().orEmpty()
+                if (timedFiles.isNotEmpty()) {
+                    appendLine()
+                    appendLine("Длительность обработки файлов в этом запуске:")
+                    for ((path, data) in timedFiles.sortedByDescending { it.value.asJsonObject["elapsed_ms"].asLong }.take(20)) {
+                        val timing = data.asJsonObject
+                        val state = if (timing["state"].asString == "completed") "результат сохранён" else "ошибка"
+                        appendLine("  ${elapsed(timing)} · $state · $path")
+                    }
+                    if (timedFiles.size > 20) appendLine("Показано 20 самых долгих из ${timedFiles.size}.")
                 }
             }
         }.trimEnd()

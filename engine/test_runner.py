@@ -68,6 +68,7 @@ class RunnerTest(unittest.TestCase):
 
         graphify = ModuleType("graphify")
         llm = ModuleType("graphify.llm")
+        llm._resolve_api_timeout = lambda: 600.0
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixture = root / "fixture.md"
@@ -240,11 +241,46 @@ class GraphifyLifecycleTest(unittest.TestCase):
             self.assertEqual(calls, [files[2], files[1]])
             self.assertEqual((result["state"], result["indexed"], result["documents"]), ("partial", 2, 1))
             attempt = json.loads((self.out / "documents-attempt.json").read_text())
-            self.assertEqual(attempt["failed_files"], [{"path": "src/gamma.md", "reasons": ["provider-timeout"]}])
+            self.assertEqual(attempt["failed_files"][0]["path"], "src/gamma.md")
+            self.assertEqual(attempt["failed_files"][0]["reasons"], ["provider-timeout"])
             with patch("graphify.llm.extract_corpus_parallel", side_effect=lambda docs, **_: complete(docs[0])) as call:
                 result = self.run_operation("update-docs")
                 self.assertEqual(call.call_args.args[0], files[2:])
             self.assertEqual((result["state"], result["indexed"], result["documents"]), ("updated", 1, 0))
+
+    def test_swallowed_provider_timeout_reports_reason_and_document_timings(self):
+        from subprocess import TimeoutExpired
+
+        timed_out = self.root / "src" / "timed-out.md"
+        complete = self.root / "src" / "complete.md"
+        for file in (timed_out, complete):
+            file.write_text("# Graphify fixture\n\nDocument body.\n")
+        self.git("add", "src")
+        self.git("commit", "-qm", "add timings fixtures")
+        self.run_operation("initialize")
+        provider = {"OPENAI_BASE_URL": "https://example.invalid/v1", "OPENAI_MODEL": "fixture",
+                    "OPENAI_API_KEY": "fixture", "GRAPHIFY_API_TIMEOUT": "350"}
+
+        def answer(units, **_):
+            if units[0] == timed_out:
+                raise TimeoutExpired("sensitive-request-details", 350)
+            return {"nodes": [{"id": "complete_fixture", "label": "Graphify fixture",
+                               "source_file": "src/complete.md"}], "edges": []}
+
+        with patch.dict(runner.os.environ, provider), patch.object(runner, "openai_available", return_value=True), \
+                patch("graphify.llm.extract_files_direct", side_effect=answer) as extract:
+            result = self.run_operation("update-docs")
+        self.assertEqual((result["indexed"], result["documents"], extract.call_count), (1, 1, 2))
+        text = (self.out / "documents-attempt.json").read_text()
+        attempt = json.loads(text)
+        self.assertNotIn("sensitive-request-details", text)
+        self.assertEqual(attempt["failed_files"], [{"path": "src/timed-out.md", "reasons": ["provider-timeout"],
+                                                    "request_timeout_seconds": 350}])
+        self.assertEqual(attempt["request_timeout_seconds"], 350)
+        timings = attempt["file_timings"]
+        self.assertEqual({path: data["state"] for path, data in timings.items()},
+                         {"src/timed-out.md": "failed", "src/complete.md": "completed"})
+        self.assertTrue(all(data["elapsed_ms"] >= 0 for data in timings.values()))
 
     def test_edge_only_slice_does_not_mark_long_document_as_complete(self):
         doc = self.root / "src" / "large.md"

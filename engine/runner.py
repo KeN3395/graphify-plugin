@@ -3,6 +3,7 @@ import argparse
 from contextlib import redirect_stdout, redirect_stderr
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import local
+from time import monotonic
 from collections import Counter
 from importlib.metadata import version
 import hashlib
@@ -291,8 +292,11 @@ class DocumentFailureSummary:
             diagnostic = "response-empty"
         elif re.match(r"\[graphify\] \S+ returned a hollow response \(content=no nodes/edges,", text):
             diagnostic = "response-no-graph"
-        elif text.startswith("[graphify] single-file chunk ") and " truncated at max_completion_tokens" in text:
-            diagnostic = "response-truncated"
+        elif text.startswith("[graphify] single-file chunk "):
+            if " timed out and cannot be split further:" in text:
+                diagnostic = "provider-timeout"
+            elif " truncated at max_completion_tokens" in text:
+                diagnostic = "response-truncated"
         if diagnostic is not None:
             counts[diagnostic] += 1
         return len(text)
@@ -423,12 +427,13 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
     if not openai_available():
         attempt["reason"] = "openai-sdk-missing"
         return None
+    from graphify.llm import _resolve_api_timeout, extract_corpus_parallel
+
     # Only publish the origin. An endpoint path, user info or query may contain credentials.
     attempt.update(destination=f"{base.scheme}://{base.netloc.rsplit('@', 1)[-1]}", model=model if model != key else "",
-                   state="processing")
+                   state="processing", request_timeout_seconds=_resolve_api_timeout())
     write_document_state(out, "documents-attempt.json", attempt)
     progress("documents-provider")
-    from graphify.llm import extract_corpus_parallel
 
     # Separate our complete-file checkpoints from the engine's per-slice cache.
     profile = document_profile()
@@ -449,6 +454,8 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
             record = {"path": str(document.relative_to(root)), "reasons": list(reasons)}
             if response is not None:
                 record["response"] = response
+            if {"timeout", "provider-timeout"}.intersection(reasons):
+                record["request_timeout_seconds"] = attempt["request_timeout_seconds"]
             attempts.append(record)
         attempt["failed_file_count"] = len(missing)
         attempt["uncovered"] = document_paths(root, sorted(missing)[:2000])
@@ -513,6 +520,9 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                 chunk_size=1, token_budget=None, max_retry_depth=depth, max_concurrency=1,
                 deep_mode=in_deep_scope(root, document, deep_roots), on_chunk_done=restore_sources,
             )
+            if counts["provider-timeout"]:
+                # The pinned engine returns an empty successful chunk on SDK timeout.
+                result["failed_chunks"] = result.get("failed_chunks", 0) + counts["provider-timeout"]
             if incomplete_chunks:
                 result["_partial_files"] = sorted({*result.get("_partial_files", []), str(document)})
                 result["incomplete_chunks"] = incomplete_chunks
@@ -547,17 +557,36 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
         recovered, recovered_counts = extract(int("response-truncated" in counts))
         return recovered, recovered_counts, True
 
+    durations = {}
+    file_timings = attempt.setdefault("file_timings", {})
+
+    def timed_extract(document):
+        started = monotonic()
+        try:
+            return extract_one(document)
+        finally:
+            durations[document] = round((monotonic() - started) * 1000)
+
+    def record_timing(document, state):
+        path = document.relative_to(root).as_posix()
+        if path in file_timings or len(file_timings) < 2000:
+            file_timings[path] = {
+                "elapsed_ms": durations[document], "state": state,
+            }
+
     if pending:
         workers = min(len(pending), max(1, int(os.environ.get("GRAPHIFY_CONCURRENCY", "1"))))
+        attempt["workers"] = workers
         pool = ThreadPoolExecutor(max_workers=workers)
         try:
             with redirect_stderr(failures):
-                futures = {pool.submit(extract_one, document): document for document in pending}
+                futures = {pool.submit(timed_extract, document): document for document in pending}
                 for future in as_completed(futures):
                     document = futures[future]
                     try:
                         result, counts, retried = future.result()
                     except Exception as error:
+                        record_timing(document, "failed")
                         code = getattr(error, "status_code", None)
                         reason = ("provider-timeout" if isinstance(error, TimeoutError)
                                   or type(error).__name__ == "APITimeoutError" else "provider-error")
@@ -567,6 +596,9 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                             reason = f"HTTP {code}"
                         fail(document, [reason])
                         continue
+                    record_timing(document, "failed")
+                    if counts["provider-timeout"]:
+                        attempt.setdefault("reason", "provider-timeout")
                     if retried:
                         attempt["retried"] = attempt.get("retried", 0) + 1
                     totals.update(counts)
@@ -602,7 +634,9 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                     except OSError:
                         fail(document, ["local-io"])
                         continue
+                    record_timing(document, "completed")
                     merge(document, result)
+                    write_document_state(out, "documents-attempt.json", attempt)
                     for field in tokens:
                         tokens[field] += result.get(field) or 0
         finally:
