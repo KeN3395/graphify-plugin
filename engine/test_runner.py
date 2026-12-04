@@ -246,6 +246,35 @@ class GraphifyLifecycleTest(unittest.TestCase):
                 self.assertEqual(call.call_args.args[0], files[2:])
             self.assertEqual((result["state"], result["indexed"], result["documents"]), ("updated", 1, 0))
 
+    def test_edge_only_slice_does_not_mark_long_document_as_complete(self):
+        doc = self.root / "src" / "large.md"
+        doc.write_text("# Introduction\n\n" + ("Substantive explanation of the constraints.\n" * 1200))
+        self.git("add", "src")
+        self.git("commit", "-qm", "add sliced document")
+        self.run_operation("initialize")
+        provider = {"OPENAI_BASE_URL": "https://example.invalid/v1", "OPENAI_MODEL": "fixture",
+                    "OPENAI_API_KEY": "fixture"}
+        calls = []
+
+        def answer(units, **_):
+            unit = units[0]
+            calls.append(unit.index)
+            if unit.index == 0:
+                return {"nodes": [{"id": "introduction", "label": "Introduction", "source_file": "src/large.md"}],
+                        "edges": []}
+            return {"nodes": [], "edges": [{"source": "x", "target": "y", "relation": "references"}]}
+
+        with patch.dict(runner.os.environ, provider), patch.object(runner, "openai_available", return_value=True), \
+                patch("graphify.llm.extract_files_direct", side_effect=answer):
+            result = self.run_operation("update-docs")
+        self.assertEqual(result["documents"], 1)
+        self.assertNotIn("indexed", result)
+        self.assertEqual(calls.count(0), 2)
+        attempt = json.loads((self.out / "documents-attempt.json").read_text())
+        failure = attempt["failed_files"][0]
+        self.assertIn("edges-without-nodes", failure["reasons"])
+        self.assertGreater(failure["response"]["incomplete_chunks"], 0)
+
     def test_missing_source_requires_text_evidence_and_edges_only_retries(self):
         guide = self.root / "src" / "guide.md"
         empty = self.root / "src" / "only-edges.md"

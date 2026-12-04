@@ -482,9 +482,10 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
             counts = failures.start_file()
             wrong_source = False
             grounded = False
+            incomplete_chunks = 0
 
-            def restore_sources(_index, _total, chunk):
-                nonlocal wrong_source, text, grounded
+            def restore_sources(_index, total, chunk):
+                nonlocal wrong_source, text, grounded, incomplete_chunks
                 restore_document_basename(root, document, chunk)
                 nodes = chunk.get("nodes", [])
                 if any(node.get("source_file") in (None, "") for node in nodes):
@@ -499,19 +500,31 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                     isinstance(source := item.get("source_file"), str) and source and root / source != document
                     for item in chunk.get("nodes", [])
                 )
+                if total > 1 and (nodes or chunk.get("edges") or chunk.get("hyperedges")):
+                    attributed = any(root / (node.get("source_file") or "") == document for node in nodes)
+                    if not attributed:
+                        incomplete_chunks += 1
+                        if not nodes and chunk.get("edges"):
+                            counts["edges-without-nodes"] += 1
+
 
             result = extract_corpus_parallel(
                 [document], backend="openai", api_key=key, model=model, root=root, cache_root=out,
                 chunk_size=1, token_budget=None, max_retry_depth=depth, max_concurrency=1,
                 deep_mode=in_deep_scope(root, document, deep_roots), on_chunk_done=restore_sources,
             )
+            if incomplete_chunks:
+                result["_partial_files"] = sorted({*result.get("_partial_files", []), str(document)})
+                result["incomplete_chunks"] = incomplete_chunks
+                if "edges-without-nodes" not in counts:
+                    counts["unattributed-slices"] += 1
             if result.get("uncovered_files") and not result.get("failed_chunks"):
                 nodes = result.get("nodes", [])
                 if wrong_source:
                     counts["source-mismatch"] += 1
                 if any(node.get("source_file") in (None, "") for node in nodes):
                     counts["nodes-without-source"] += 1
-                if not nodes and result.get("edges"):
+                if not nodes and result.get("edges") and not incomplete_chunks:
                     counts["edges-without-nodes"] += 1
             if grounded and complete_document(root, document, result):
                 bound = [node for node in result["nodes"] if node.get("source_file")]
@@ -572,10 +585,12 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                             else:
                                 reasons.append("source-omitted")
                         response = None
-                        if {"nodes-without-source", "edges-without-nodes"}.intersection(reasons):
+                        if {"nodes-without-source", "edges-without-nodes", "unattributed-slices"}.intersection(reasons):
                             nodes = result.get("nodes", [])
                             response = {"nodes": len(nodes), "edges": len(result.get("edges", [])),
                                         "without_source": sum(node.get("source_file") in (None, "") for node in nodes)}
+                            if result.get("incomplete_chunks"):
+                                response["incomplete_chunks"] = result["incomplete_chunks"]
                         fail(document, reasons, response)
                         continue
                     try:

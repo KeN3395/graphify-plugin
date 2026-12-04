@@ -705,6 +705,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "source-mismatch" -> "модель указала другой или неверный путь к исходнику"
                     "nodes-without-source" -> "модель вернула узлы без подтверждаемой привязки к файлу"
                     "edges-without-nodes" -> "модель вернула связи без узлов"
+                    "unattributed-slices" -> "часть документа осталась без привязанных узлов"
                     "source-omitted" -> "модель вернула результат без узлов для этого файла"
                     "incomplete" -> "неполный результат"
                     "file-changed" -> "файл изменился во время обработки"
@@ -713,7 +714,9 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 }
             }
             val stats = failure.getAsJsonObject("response")?.let {
-                "узлов: ${it["nodes"].asInt}, связей: ${it["edges"].asInt}, узлов без пути: ${it["without_source"].asInt}"
+                val counts = "узлов: ${it["nodes"].asInt}, связей: ${it["edges"].asInt}, узлов без пути: ${it["without_source"].asInt}"
+                val chunks = it["incomplete_chunks"]?.asInt
+                if (chunks == null) counts else "$counts, неполных частей: $chunks"
             }
             failure["path"].asString to listOfNotNull(reasons, stats).joinToString(" · ")
         }.orEmpty()
@@ -772,6 +775,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                         "source-mismatch" -> "Неверная привязка ответа к исходнику"
                         "nodes-without-source" -> "Узлы без привязки к исходнику"
                         "edges-without-nodes" -> "Связи без узлов"
+                        "unattributed-slices" -> "Части документа без привязанных узлов"
                         "response-empty" -> "Пустой ответ модели"
                         "response-no-graph" -> "Ответ без разбираемых узлов и связей"
                         "response-truncated" -> "Ответ обрезан лимитом токенов"
