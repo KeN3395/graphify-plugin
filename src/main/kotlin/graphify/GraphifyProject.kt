@@ -695,7 +695,7 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         val count = queue?.get("count")?.asInt
         val failedFiles = attempt?.getAsJsonArray("failed_files")?.associate { entry ->
             val failure = entry.asJsonObject
-            failure["path"].asString to failure.getAsJsonArray("reasons").joinToString(", ") { reason ->
+            val reasons = failure.getAsJsonArray("reasons").joinToString(", ") { reason ->
                 when (val code = reason.asString) {
                     "timeout", "provider-timeout" -> "тайм-аут запроса"
                     "other", "provider-error" -> "ошибка провайдера"
@@ -703,6 +703,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     "response-no-graph" -> "в ответе модели нет разбираемых узлов и связей"
                     "response-truncated" -> "ответ модели обрезан лимитом токенов"
                     "source-mismatch" -> "модель указала другой или неверный путь к исходнику"
+                    "nodes-without-source" -> "модель вернула узлы без подтверждаемой привязки к файлу"
+                    "edges-without-nodes" -> "модель вернула связи без узлов"
                     "source-omitted" -> "модель вернула результат без узлов для этого файла"
                     "incomplete" -> "неполный результат"
                     "file-changed" -> "файл изменился во время обработки"
@@ -710,6 +712,10 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     else -> code
                 }
             }
+            val stats = failure.getAsJsonObject("response")?.let {
+                "узлов: ${it["nodes"].asInt}, связей: ${it["edges"].asInt}, узлов без пути: ${it["without_source"].asInt}"
+            }
+            failure["path"].asString to listOfNotNull(reasons, stats).joinToString(" · ")
         }.orEmpty()
         val rows = files?.map { file ->
             val row = file.asJsonObject
@@ -764,6 +770,8 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                     val label = when (category) {
                         "timeout" -> "Тайм-аут"
                         "source-mismatch" -> "Неверная привязка ответа к исходнику"
+                        "nodes-without-source" -> "Узлы без привязки к исходнику"
+                        "edges-without-nodes" -> "Связи без узлов"
                         "response-empty" -> "Пустой ответ модели"
                         "response-no-graph" -> "Ответ без разбираемых узлов и связей"
                         "response-truncated" -> "Ответ обрезан лимитом токенов"

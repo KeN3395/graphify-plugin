@@ -342,6 +342,25 @@ def restore_document_basename(root, document, chunk):
                 item.setdefault("verification", "unverified")
 
 
+def restore_grounded_sources(root, document, nodes, text):
+    relative = document.relative_to(root).as_posix()
+    restored = False
+    for node in nodes:
+        if node.get("source_file") not in (None, "") or node.get("_partial"):
+            continue
+        label = node.get("label")
+        if not isinstance(label, str):
+            continue
+        label = label.strip()
+        if len(label) < 4 or not re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", text, re.IGNORECASE):
+            continue
+        node["source_file"] = relative
+        restored = True
+        if node.get("file_type") == "code":
+            node.setdefault("verification", "unverified")
+    return restored
+
+
 def complete_document(root, document, result):
     if result.get("failed_chunks") or result.get("uncovered_files") or result.get("_partial_files"):
         return False
@@ -423,11 +442,14 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
         suffix = f":{len(missing)}" if missing else ""
         progress(f"documents-progress:{len(completed)}:{len(documents)}{suffix}")
 
-    def fail(document, reasons):
+    def fail(document, reasons, response=None):
         missing.append(document)
         attempts = attempt.setdefault("failed_files", [])
         if len(attempts) < 2000:
-            attempts.append({"path": str(document.relative_to(root)), "reasons": list(reasons)})
+            record = {"path": str(document.relative_to(root)), "reasons": list(reasons)}
+            if response is not None:
+                record["response"] = response
+            attempts.append(record)
         attempt["failed_file_count"] = len(missing)
         attempt["uncovered"] = document_paths(root, sorted(missing)[:2000])
         write_document_state(out, "documents-attempt.json", attempt)
@@ -453,13 +475,26 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
     tokens = {"input_tokens": 0, "output_tokens": 0}
 
     def extract_one(document):
+        text = None
+
         def extract(depth):
+            nonlocal text
             counts = failures.start_file()
             wrong_source = False
+            grounded = False
 
             def restore_sources(_index, _total, chunk):
-                nonlocal wrong_source
+                nonlocal wrong_source, text, grounded
                 restore_document_basename(root, document, chunk)
+                nodes = chunk.get("nodes", [])
+                if any(node.get("source_file") in (None, "") for node in nodes):
+                    if text is None:
+                        try:
+                            with document.open(encoding="utf-8") as source_file:
+                                text = source_file.read(262_144)
+                        except (OSError, UnicodeError):
+                            text = ""
+                    grounded |= restore_grounded_sources(root, document, nodes, text)
                 wrong_source |= any(
                     isinstance(source := item.get("source_file"), str) and source and root / source != document
                     for item in chunk.get("nodes", [])
@@ -470,12 +505,28 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                 chunk_size=1, token_budget=None, max_retry_depth=depth, max_concurrency=1,
                 deep_mode=in_deep_scope(root, document, deep_roots), on_chunk_done=restore_sources,
             )
-            if wrong_source and result.get("uncovered_files"):
-                counts["source-mismatch"] += 1
+            if result.get("uncovered_files") and not result.get("failed_chunks"):
+                nodes = result.get("nodes", [])
+                if wrong_source:
+                    counts["source-mismatch"] += 1
+                if any(node.get("source_file") in (None, "") for node in nodes):
+                    counts["nodes-without-source"] += 1
+                if not nodes and result.get("edges"):
+                    counts["edges-without-nodes"] += 1
+            if grounded and complete_document(root, document, result):
+                bound = [node for node in result["nodes"] if node.get("source_file")]
+                removed = {node.get("id") for node in result["nodes"] if not node.get("source_file")} - {
+                    node.get("id") for node in bound
+                }
+                result["nodes"] = bound
+                result["edges"] = [edge for edge in result.get("edges", [])
+                                   if edge.get("source") not in removed and edge.get("target") not in removed]
+                result["hyperedges"] = [edge for edge in result.get("hyperedges", [])
+                                        if not removed.intersection(edge.get("nodes") or [])]
             return result, counts
 
         result, counts = extract(0)
-        retryable = {"response-empty", "response-no-graph", "response-truncated"}
+        retryable = {"response-empty", "response-no-graph", "response-truncated", "edges-without-nodes"}
         if result.get("failed_chunks") or complete_document(root, document, result) or not retryable.intersection(counts):
             return result, counts, False
         # A usable HTTP response with missing output is different from a transport
@@ -520,7 +571,12 @@ def extract_documents(root, out, documents, attempt, progress=lambda stage: None
                                 reasons.append("incomplete")
                             else:
                                 reasons.append("source-omitted")
-                        fail(document, reasons)
+                        response = None
+                        if {"nodes-without-source", "edges-without-nodes"}.intersection(reasons):
+                            nodes = result.get("nodes", [])
+                            response = {"nodes": len(nodes), "edges": len(result.get("edges", [])),
+                                        "without_source": sum(node.get("source_file") in (None, "") for node in nodes)}
+                        fail(document, reasons, response)
                         continue
                     try:
                         if document_checkpoint(root, out, document, profile, in_deep_scope(root, document, deep_roots))[2] != identity:

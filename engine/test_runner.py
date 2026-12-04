@@ -246,6 +246,43 @@ class GraphifyLifecycleTest(unittest.TestCase):
                 self.assertEqual(call.call_args.args[0], files[2:])
             self.assertEqual((result["state"], result["indexed"], result["documents"]), ("updated", 1, 0))
 
+    def test_missing_source_requires_text_evidence_and_edges_only_retries(self):
+        guide = self.root / "src" / "guide.md"
+        empty = self.root / "src" / "only-edges.md"
+        for doc in (guide, empty):
+            doc.write_text("# Guide\n\nUse incomplete_message for errors.\n")
+        self.git("add", "src")
+        self.git("commit", "-qm", "add evidence fixtures")
+        self.run_operation("initialize")
+        provider = {"OPENAI_BASE_URL": "https://example.invalid/v1", "OPENAI_MODEL": "fixture",
+                    "OPENAI_API_KEY": "fixture"}
+        calls = []
+
+        def answer(units, **_):
+            from graphify.llm import unit_path
+
+            doc = unit_path(units[0])
+            calls.append(doc)
+            if doc == empty:
+                return {"nodes": [], "edges": [{"source": "x", "target": "y", "relation": "references"}]}
+            return {"nodes": [
+                {"id": "supported", "label": "incomplete_message"},
+                {"id": "unsupported", "label": "incomplete"},
+            ], "edges": []}
+
+        with patch.dict(runner.os.environ, provider), patch.object(runner, "openai_available", return_value=True), \
+                patch("graphify.llm.extract_files_direct", side_effect=answer):
+            result = self.run_operation("update-docs")
+        self.assertEqual((calls.count(guide), calls.count(empty)), (1, 2))
+        self.assertEqual((result["indexed"], result["documents"]), (1, 1))
+        nodes = {n["id"]: n for n in runner.validate_graph(self.out / "graph.json")["nodes"]}
+        self.assertEqual(nodes["supported"]["source_file"], "src/guide.md")
+        self.assertNotIn("unsupported", nodes)
+        attempt = json.loads((self.out / "documents-attempt.json").read_text())
+        self.assertEqual(attempt["failed_files"], [{"path": "src/only-edges.md", "reasons": ["edges-without-nodes"],
+                                                    "response": {"nodes": 0, "edges": 1, "without_source": 0}}])
+        self.assertEqual(attempt["failed_file_count"], 1)
+
     def test_single_document_recovers_basename_without_rebinding_other_sources(self):
         guide = self.root / "src" / "guide"
         guide.mkdir()
