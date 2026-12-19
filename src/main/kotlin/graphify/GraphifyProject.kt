@@ -171,6 +171,21 @@ internal class GraphifyProject(private val project: Project, private val scope: 
         }
     }
 
+    private var runtimeWarning: Notification? = null
+
+    fun offerRuntimeWizard() {
+        if (runtimeWarning?.isExpired == false) return
+        runtimeWarning = NotificationGroupManager.getInstance().getNotificationGroup("Graphify")
+            .createNotification("Graphify: окружение Python недоступно",
+                "Выберите рабочее окружение в настройках или подготовьте его мастером.", NotificationType.ERROR)
+            .addAction(NotificationAction.createSimpleExpiring("Открыть мастер окружения") {
+                inspectRuntime { status ->
+                    showEnvironmentWizard(project, status) { prepareRuntime { refreshNow() } }
+                }
+            })
+            .also { it.notify(project) }
+    }
+
     fun prepareRuntime(onReady: () -> Unit) {
         if (!project.isTrusted()) {
             Messages.showErrorDialog(project, "Настройка Graphify доступна в доверенном проекте.", "Graphify")
@@ -460,9 +475,15 @@ internal class GraphifyProject(private val project: Project, private val scope: 
                 operationText.value = "Операция отменена."
                 throw error
             } catch (error: Exception) {
-                finishAutomatic("Исполнитель недоступен. Проверьте путь к Python в настройках.")
-                operationText.value = "Исполнитель недоступен. Проверьте путь к Python в настройках."
-                if (showResult) Messages.showErrorDialog(project, operationText.value, "Graphify")
+                if (error is GraphifyRuntimeMissing) {
+                    val message = error.message.orEmpty()
+                    finishAutomatic(message)
+                    operationText.value = message
+                } else {
+                    finishAutomatic("Исполнитель недоступен. Проверьте путь к Python в настройках.")
+                    operationText.value = "Исполнитель недоступен. Проверьте путь к Python в настройках."
+                    if (showResult) Messages.showErrorDialog(project, operationText.value, "Graphify")
+                }
             } finally {
                 if (operationJob == kotlin.coroutines.coroutineContext[Job] || operationJob == null) {
                     documentsRunning = false

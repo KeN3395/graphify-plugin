@@ -6,6 +6,8 @@ import com.intellij.credentialStore.CredentialAttributes
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.components.service
+import com.intellij.openapi.application.EDT
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import java.nio.file.Files
@@ -26,7 +28,13 @@ internal object GraphifyRunner {
         draftToken: String? = null,
         onProgress: ((String) -> Unit)? = null,
     ): JsonObject {
-        val python = GraphifyRuntime.prepare(settings.pythonPath)
+        val needsProvider = operation in setOf("update-docs", "label-report")
+        val python = GraphifyRuntime.find(settings.pythonPath, requireOpenAi = needsProvider) ?: run {
+            withContext(Dispatchers.EDT) {
+                project.service<GraphifyProject>().offerRuntimeWizard()
+            }
+            throw GraphifyRuntimeMissing()
+        }
         if (python.toString() != settings.pythonPath) {
             project.service<GraphifySettings>().replacePythonPath(settings.pythonPath, python.toString())
         }

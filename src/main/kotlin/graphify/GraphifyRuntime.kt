@@ -8,23 +8,30 @@ import kotlinx.coroutines.sync.withLock
 import java.nio.file.Files
 import java.nio.file.Path
 
+internal class GraphifyRuntimeMissing : IllegalStateException(
+    "Совместимое окружение Python с Graphify не найдено."
+)
+
 internal object GraphifyRuntime {
     private val installLock = Mutex()
     private const val SUPPORTED_PYTHON = ">=3.11.5,<3.15"
     private const val PYTHON_PROBE = "import sys; assert (3, 11, 5) <= sys.version_info < (3, 15)"
     private const val ENGINE_PROBE = "$PYTHON_PROBE; from importlib.metadata import version; assert version('graphifyy') == '0.9.96'"
-    private const val FULL_PROBE = "$ENGINE_PROBE; from openai import OpenAI; import mcp, pypdf"
+    private const val PROVIDER_PROBE = "$ENGINE_PROBE; from openai import OpenAI"
+    private const val FULL_PROBE = "$PROVIDER_PROBE; import mcp, pypdf"
+
+    suspend fun find(configured: String, requireOpenAi: Boolean = false): Path? =
+        runInterruptible(Dispatchers.IO) {
+            findExisting(configured, if (requireOpenAi) PROVIDER_PROBE else ENGINE_PROBE)
+        }
 
     suspend fun prepare(configured: String, requireOpenAi: Boolean = false, onProgress: (String) -> Unit = {}): Path = installLock.withLock {
         val probe = if (requireOpenAi) FULL_PROBE else ENGINE_PROBE
         runInterruptible(Dispatchers.IO) {
-            val selected = runCatching { Path.of(configured) }.getOrNull()
-            if (selected != null && usable(selected, probe)) return@runInterruptible selected
+            findExisting(configured, probe)?.let { return@runInterruptible it }
 
             val storage = storage()
             Files.createDirectories(storage)
-            readyPython(storage, probe)?.let { return@runInterruptible it }
-
             val system = Path.of(PathManager.getSystemPath())
             val environment = Files.createTempDirectory(storage, "env-")
             val target = environment.resolve(GraphifyBootstrap.environmentPython)
@@ -56,10 +63,8 @@ internal object GraphifyRuntime {
     }
 
     suspend fun inspect(configured: String): String = runInterruptible(Dispatchers.IO) {
-        val selected = runCatching { Path.of(configured) }.getOrNull()
-        val python = selected?.takeIf { usable(it, FULL_PROBE) }
-            ?: readyPython(storage(), FULL_PROBE)
-            ?: return@runInterruptible "Рабочее окружение Graphify не найдено. Плагин установит совместимый Python 3.11.5–3.14 и Graphify."
+        val python = findExisting(configured, FULL_PROBE)
+            ?: return@runInterruptible "Рабочее окружение Graphify не найдено. Мастер установит совместимый Python 3.11.5–3.14 и Graphify."
         buildString {
             appendLine("Подходящий Python: $python")
             appendLine("Graphify 0.9.96: готов")
@@ -83,6 +88,22 @@ internal object GraphifyRuntime {
                 .map { it.resolve(GraphifyBootstrap.environmentPython) }
                 .firstOrNull { usable(it, probe) }
         }
+    }
+
+    private fun findExisting(configured: String, probe: String): Path? {
+        val selected = runCatching { Path.of(configured) }.getOrNull()
+        if (selected != null && usable(selected, probe)) return selected
+        readyPython(storage(), probe)?.let { return it }
+
+        val pathDirs = System.getenv("PATH").orEmpty().split(java.io.File.pathSeparatorChar)
+        val standardDirs = if (GraphifyBootstrap.windows) emptyList() else listOf("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
+        val directories = (pathDirs + standardDirs).filter(String::isNotBlank).distinct()
+            .mapNotNull { runCatching { Path.of(it) }.getOrNull() }
+            .filterNot { GraphifyBootstrap.windows && it.endsWith("WindowsApps") }
+        val names = if (GraphifyBootstrap.windows) listOf("python.exe", "python3.exe")
+            else (14 downTo 11).map { "python3.$it" } + "python3"
+        return names.asSequence().flatMap { name -> directories.asSequence().map { it.resolve(name) } }
+            .firstOrNull { usable(it, probe) }
     }
 
     private fun usable(python: Path, probe: String): Boolean =
