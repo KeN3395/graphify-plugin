@@ -60,6 +60,10 @@ internal class GraphifySettings :
         get() = state.pythonPath
         set(value) { updateState { it.copy(pythonPath = value.trim()) } }
 
+    fun replacePythonPath(previous: String, replacement: String) {
+        updateState { if (it.pythonPath == previous) it.copy(pythonPath = replacement) else it }
+    }
+
     var providerUrl: String
         get() = state.providerUrl
         set(value) { updateState { it.copy(providerUrl = value.trim()) } }

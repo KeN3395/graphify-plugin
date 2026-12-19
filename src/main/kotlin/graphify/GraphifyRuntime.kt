@@ -10,58 +10,40 @@ import java.nio.file.Path
 
 internal object GraphifyRuntime {
     private val installLock = Mutex()
-    private val engineProbe = "from importlib.metadata import version; " +
-        "raise SystemExit(version('graphifyy') != '0.9.96')"
-    private val pythonProbe = "import sys; raise SystemExit(not ((3, 11, 5) <= sys.version_info < (3, 15)))"
+    private const val SUPPORTED_PYTHON = ">=3.11.5,<3.15"
+    private const val PYTHON_PROBE = "import sys; assert (3, 11, 5) <= sys.version_info < (3, 15)"
+    private const val ENGINE_PROBE = "$PYTHON_PROBE; from importlib.metadata import version; assert version('graphifyy') == '0.9.96'"
+    private const val FULL_PROBE = "$ENGINE_PROBE; from openai import OpenAI; import mcp, pypdf"
 
     suspend fun prepare(configured: String, requireOpenAi: Boolean = false, onProgress: (String) -> Unit = {}): Path = installLock.withLock {
-        val probe = if (requireOpenAi) "from openai import OpenAI; import mcp, pypdf; $engineProbe" else engineProbe
+        val probe = if (requireOpenAi) FULL_PROBE else ENGINE_PROBE
         runInterruptible(Dispatchers.IO) {
             val selected = runCatching { Path.of(configured) }.getOrNull()
             if (selected != null && usable(selected, probe)) return@runInterruptible selected
 
-            val storage = Path.of(PathManager.getSystemPath(), "graphify", "python")
+            val storage = storage()
             Files.createDirectories(storage)
-            val runtime = Files.newDirectoryStream(storage, "env-*").use { entries ->
-                entries.asSequence()
-                    .filter { Files.isRegularFile(it.resolve(".ready")) }
-                    .map { it.resolve(GraphifyBootstrap.environmentPython) }
-                    .firstOrNull { usable(it, probe) }
-            }
-            if (runtime != null) return@runInterruptible runtime
+            readyPython(storage, probe)?.let { return@runInterruptible it }
 
             val system = Path.of(PathManager.getSystemPath())
-            val python = candidates(selected).firstOrNull { usable(it, pythonProbe) }
             val environment = Files.createTempDirectory(storage, "env-")
             val target = environment.resolve(GraphifyBootstrap.environmentPython)
             try {
-                // Prefer a normal venv when the existing Python includes venv and pip.
-                if (python != null) onProgress("Создание отдельного окружения Python…")
-                val existingVenv = python != null && run(listOf(python.toString(), "-I", "-m", "venv",
-                    environment.toString()), system, 120) &&
-                    run(listOf(target.toString(), "-I", "-m", "pip", "--version"), system, 10)
-                onProgress("Установка движка Graphify из PyPI…")
-                if (existingVenv) {
-                    check(run(listOf(target.toString(), "-I", "-m", "pip", "--isolated", "install",
-                        "--index-url", "https://pypi.org/simple", PACKAGES), system, 600)) { PACKAGE_ERROR }
-                } else {
-                    val uv = GraphifyBootstrap.uv(storage, onProgress).toString()
-                    val uvEnvironment = mapOf(
-                        "UV_PYTHON_INSTALL_DIR" to storage.resolve("managed").toString(),
-                        "UV_CACHE_DIR" to storage.resolve("uv-cache").toString(),
-                    )
-                    environment.toFile().deleteRecursively()
-                    onProgress("Установка Python 3.13 и создание окружения…")
-                    check(GraphifyBootstrap.run(listOf(uv, "--no-config", "venv", "--managed-python",
-                        "--python", "3.13", environment.toString()), system, 600, uvEnvironment)) {
-                        "Не удалось установить Python 3.13. Проверьте доступ к GitHub и прокси."
-                    }
-                    onProgress("Установка движка Graphify из PyPI…")
-                    check(GraphifyBootstrap.run(listOf(uv, "--no-config", "pip", "install", "--python",
-                        target.toString(), "--default-index", "https://pypi.org/simple", PACKAGES),
-                        system, 600, uvEnvironment)) { PACKAGE_ERROR }
+                val uv = GraphifyBootstrap.uv(storage, onProgress).toString()
+                val uvEnvironment = mapOf(
+                    "UV_PYTHON_INSTALL_DIR" to storage.resolve("managed").toString(),
+                    "UV_CACHE_DIR" to storage.resolve("uv-cache").toString(),
+                )
+                onProgress("Поиск совместимого Python и создание окружения Graphify…")
+                check(GraphifyBootstrap.run(listOf(uv, "--no-config", "venv", "--managed-python",
+                    "--python", SUPPORTED_PYTHON, environment.toString()), system, 600, uvEnvironment)) {
+                    "Не удалось подготовить совместимый Python. Проверьте доступ к GitHub и прокси."
                 }
-                check(usable(target, engineProbe + "; from openai import OpenAI; import mcp, pypdf")) {
+                onProgress("Установка движка Graphify из PyPI…")
+                check(GraphifyBootstrap.run(listOf(uv, "--no-config", "pip", "install", "--python",
+                    target.toString(), "--default-index", "https://pypi.org/simple", PACKAGES),
+                    system, 600, uvEnvironment)) { PACKAGE_ERROR }
+                check(usable(target, FULL_PROBE)) {
                     "Установленное окружение Graphify не прошло проверку компонентов."
                 }
                 Files.createFile(environment.resolve(".ready"))
@@ -75,12 +57,12 @@ internal object GraphifyRuntime {
 
     suspend fun inspect(configured: String): String = runInterruptible(Dispatchers.IO) {
         val selected = runCatching { Path.of(configured) }.getOrNull()
-        val python = candidates(selected).firstOrNull { usable(it, pythonProbe) }
-            ?: return@runInterruptible "Python 3.11.5–3.14 не найден. Мастер установит Python 3.13 и Graphify."
+        val python = selected?.takeIf { usable(it, FULL_PROBE) }
+            ?: readyPython(storage(), FULL_PROBE)
+            ?: return@runInterruptible "Рабочее окружение Graphify не найдено. Плагин установит совместимый Python 3.11.5–3.14 и Graphify."
         buildString {
             appendLine("Подходящий Python: $python")
-            appendLine(if (usable(python, engineProbe)) "Graphify 0.9.96: готов"
-                else "Graphify 0.9.96: будет установлен в отдельное окружение")
+            appendLine("Graphify 0.9.96: готов")
             for ((name, probe) in mapOf(
                 "OpenAI SDK" to "from openai import OpenAI", "MCP" to "import mcp",
                 "Поддержка PDF" to "import pypdf", "Экспорт SVG (дополнительно)" to "import matplotlib",
@@ -91,16 +73,15 @@ internal object GraphifyRuntime {
     private const val PACKAGES = "graphifyy[mcp,openai,pdf]==0.9.96"
     private const val PACKAGE_ERROR = "Не удалось установить Graphify из PyPI. Проверьте доступ к pypi.org."
 
-    private fun candidates(selected: Path?) = sequence {
-        if (selected != null) yield(selected)
-        val pathDirs = System.getenv("PATH").orEmpty().split(java.io.File.pathSeparatorChar)
-        val standardDirs = if (GraphifyBootstrap.windows) emptyList() else listOf("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
-        val names = if (GraphifyBootstrap.windows) listOf("python.exe", "python3.exe")
-            else (14 downTo 11).map { "python3.$it" } + "python3"
-        for (directory in (pathDirs + standardDirs).filter(String::isNotBlank).distinct()) {
-            val path = runCatching { Path.of(directory) }.getOrNull() ?: continue
-            if (GraphifyBootstrap.windows && path.endsWith("WindowsApps")) continue
-            for (name in names) yield(path.resolve(name))
+    private fun storage() = Path.of(PathManager.getSystemPath(), "graphify", "python")
+
+    private fun readyPython(storage: Path, probe: String): Path? {
+        if (!Files.isDirectory(storage)) return null
+        return Files.newDirectoryStream(storage, "env-*").use { entries ->
+            entries.asSequence()
+                .filter { Files.isRegularFile(it.resolve(".ready")) }
+                .map { it.resolve(GraphifyBootstrap.environmentPython) }
+                .firstOrNull { usable(it, probe) }
         }
     }
 
